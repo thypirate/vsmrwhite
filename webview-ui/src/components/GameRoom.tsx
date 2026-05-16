@@ -56,6 +56,11 @@ export default function GameRoom({
     setVoted(null);
   }, [phase]);
 
+  //update player list when room changes
+  useEffect(() => {
+    setVoted(null);
+  }, [room.players]);
+
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setInput(e.target.value);
     if (!isTyping) {
@@ -121,7 +126,7 @@ export default function GameRoom({
       <div className={`word-banner ${isMrWhite ? "is-mr-white" : ""}`}>
         {isMrWhite ? (
           <span>
-            You are <strong>Mr. White</strong> 🕵️ — blend in!
+            You are <strong>Mr. White</strong>
           </span>
         ) : (
           <span>
@@ -133,7 +138,7 @@ export default function GameRoom({
       {/* Phase bar */}
       {phase === "vote" && (
         <div className="phase-bar vote-phase">
-          🗳️ <strong>Voting</strong> — tap a player to cast your vote
+          <strong>Voting</strong> — tap a player to cast your vote
         </div>
       )}
 

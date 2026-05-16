@@ -11,6 +11,7 @@ export interface Player {
   avatarUrl: string;
   isHost: boolean;
   isAlive: boolean;
+  status: "connected" | "in-lobby" | "in-game" | "disconnected";
 }
 
 export interface Room {

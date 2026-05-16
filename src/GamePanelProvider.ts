@@ -1,40 +1,42 @@
-import * as vscode from 'vscode';
-import { getNonce } from './getNonce';
+import * as vscode from "vscode";
+import { getNonce } from "./getNonce";
 
 export class GamePanelProvider implements vscode.WebviewViewProvider {
   _view?: vscode.WebviewView;
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
-    private readonly _context: vscode.ExtensionContext
+    private readonly _context: vscode.ExtensionContext,
   ) {}
 
   public resolveWebviewView(webviewView: vscode.WebviewView) {
     this._view = webviewView;
 
     const serverUrl = vscode.workspace
-      .getConfiguration('mrWhite')
-      .get<string>('serverUrl', 'ws://localhost:3001');
+      .getConfiguration("mrWhite")
+      .get<string>(
+        "serverUrl",
+        "wss://vsmrwhite-server-production.up.railway.app",
+      );
 
     webviewView.webview.options = {
       enableScripts: true,
-      localResourceRoots: [this._extensionUri]
+      localResourceRoots: [this._extensionUri],
     };
 
     webviewView.webview.html = this._getHtml(webviewView.webview, serverUrl);
 
     webviewView.webview.onDidReceiveMessage(async (message) => {
       switch (message.type) {
-        case 'request_login':
+        case "request_login":
           await this.requestLogin();
           break;
-        case 'logout':
+        case "logout":
           // VS Code manages the GitHub session; just notify the webview
-          this._view?.webview.postMessage({ type: 'logged_out' });
+          this._view?.webview.postMessage({ type: "logged_out" });
           break;
       }
     });
-
     // Try to restore an existing GitHub session silently
     this._restoreSession(webviewView.webview);
   }
@@ -42,14 +44,14 @@ export class GamePanelProvider implements vscode.WebviewViewProvider {
   public async requestLogin() {
     try {
       const session = await vscode.authentication.getSession(
-        'github',
-        ['read:user', 'user:email'],
-        { createIfNone: true }
+        "github",
+        ["read:user", "user:email"],
+        { createIfNone: true },
       );
       if (session && this._view) {
         this._view.webview.postMessage({
-          type: 'github_token',
-          token: session.accessToken
+          type: "github_token",
+          token: session.accessToken,
         });
       }
     } catch (err) {
@@ -60,14 +62,14 @@ export class GamePanelProvider implements vscode.WebviewViewProvider {
   private async _restoreSession(webview: vscode.Webview) {
     try {
       const session = await vscode.authentication.getSession(
-        'github',
-        ['read:user', 'user:email'],
-        { createIfNone: false }
+        "github",
+        ["read:user", "user:email"],
+        { createIfNone: false },
       );
       if (session) {
         webview.postMessage({
-          type: 'github_token',
-          token: session.accessToken
+          type: "github_token",
+          token: session.accessToken,
         });
       }
     } catch {
@@ -78,14 +80,14 @@ export class GamePanelProvider implements vscode.WebviewViewProvider {
   private _getHtml(webview: vscode.Webview, serverUrl: string): string {
     const nonce = getNonce();
     const scriptUri = webview.asWebviewUri(
-      vscode.Uri.joinPath(this._extensionUri, 'dist', 'webview.js')
+      vscode.Uri.joinPath(this._extensionUri, "dist", "webview.js"),
     );
     const resetCssUri = webview.asWebviewUri(
-      vscode.Uri.joinPath(this._extensionUri, 'media', 'reset.css')
+      vscode.Uri.joinPath(this._extensionUri, "media", "reset.css"),
     );
 
     // Strip protocol to build CSP connect-src for both ws:// and wss://
-    const wsHost = serverUrl.replace(/^wss?:\/\//, '');
+    const wsHost = serverUrl.replace(/^wss?:\/\//, "");
 
     return `<!DOCTYPE html>
 <html lang="en">

@@ -131,6 +131,19 @@ export default function App() {
           setView("game");
           break;
 
+        case "game_rejoined":
+          setRoom(msg.room as Room);
+          setGameState({
+            ...DEFAULT_GAME_STATE,
+            phase: "start",
+            round: msg.round as number,
+            word: msg.word as string | null,
+            isMrWhite: msg.isMrWhite as boolean,
+            messages: msg.messages as GameState["messages"],
+          });
+          setView("game");
+          break;
+
         case "chat_message":
           setGameState((prev) => ({
             ...prev,
@@ -285,11 +298,13 @@ export default function App() {
         onCreateRoom={() => send({ type: "create_room" })}
         onJoinRoom={(code) => send({ type: "join_room", roomCode: code })}
         onLeaveRoom={() => {
+
           send({ type: "leave_room" });
           setRoom(null);
         }}
         onStartGame={() => send({ type: "start_game" })}
         onLogout={() => {
+
           wsRef.current?.close();
           tokenRef.current = null;
           vscode.postMessage({ type: "logout" });
@@ -315,6 +330,7 @@ export default function App() {
         onGuessWord={(word) => send({ type: "guess_word", word })}
         onStartVote={() => send({ type: "start_vote" })}
         onBackToLobby={() => {
+
           send({ type: "leave_room" });
           setRoom(null);
           setView("lobby");

@@ -27,6 +27,9 @@ export default function Lobby({
   // const canStart = !!room && room.players.length >= 3 && isHost;
   const canStart = !!room && isHost;
 
+  // update player join lobby
+  React.useEffect(() => {}, [room]);
+
   return (
     <div className="lobby-container">
       <header className="lobby-header">
