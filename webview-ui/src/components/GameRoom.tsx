@@ -5,6 +5,7 @@ interface GameRoomProps {
   user: User;
   room: Room;
   gameState: GameState;
+  setGameState: React.Dispatch<React.SetStateAction<GameState>>;
   onSendMessage: (msg: string) => void;
   onTypingStart: () => void;
   onTypingStop: () => void;
@@ -18,6 +19,7 @@ export default function GameRoom({
   user,
   room,
   gameState,
+  setGameState,
   onSendMessage,
   onTypingStart,
   onTypingStop,
@@ -46,6 +48,7 @@ export default function GameRoom({
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const isHost = room.hostId === user.id;
+  const isAlive = room.players.find((p) => p.id === user.id)?.isAlive ?? true;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -53,6 +56,14 @@ export default function GameRoom({
 
   // Reset vote indicator when phase changes
   useEffect(() => {
+    if (phase === 'result'){
+        setTimeout(() => {
+        setGameState((prev) => ({
+            ...prev,
+            phase: "start",
+          }));
+      }, 5000);
+    }
     setVoted(null);
   }, [phase]);
 
@@ -87,7 +98,7 @@ export default function GameRoom({
   };
 
   const handleVote = (targetId: string) => {
-    if (voted || targetId === user.id) return;
+    if (voted || targetId === user.id || !isAlive) return;
     setVoted(targetId);
     onVote(targetId);
   };
@@ -141,7 +152,6 @@ export default function GameRoom({
           <strong>Voting</strong> — tap a player to cast your vote
         </div>
       )}
-
       {phase === "result" && eliminatedPlayer && (
         <div
           className={`phase-bar result-phase ${isMrWhiteRevealed ? "caught" : "wrong"}`}
@@ -161,6 +171,7 @@ export default function GameRoom({
             isMe={p.id === user.id}
             phase={phase}
             voted={voted}
+            voterIsAlive={isAlive}
             onVote={handleVote}
           />
         ))}
@@ -194,8 +205,7 @@ export default function GameRoom({
       </div>
 
       {/* Mr. White guess input (shown after being eliminated) */}
-      {isMrWhite &&
-        phase === "result" &&
+      {isMrWhite  && isMrWhiteRevealed &&
         eliminatedPlayer?.id === user.id &&
         !winner && (
           <div className="guess-zone">
@@ -259,15 +269,17 @@ function PlayerChip({
   isMe,
   phase,
   voted,
+  voterIsAlive,
   onVote,
 }: {
   player: Player;
   isMe: boolean;
   phase: string;
   voted: string | null;
+  voterIsAlive: boolean;
   onVote: (id: string) => void;
 }) {
-  const canVote = phase === "vote" && !isMe && player.isAlive && !voted;
+  const canVote = phase === "vote" && !isMe && player.isAlive && !voted && voterIsAlive;
   const isVoted = voted === player.id;
 
   return (
