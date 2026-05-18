@@ -1,0 +1,80 @@
+{
+  "name": "mr-white",
+  "displayName": "Mr. White",
+  "description": "A social deduction game as a VS Code Extension — find Mr. White before it's too late",
+  "publisher": "guypirate",
+  "version": "0.0.2",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "mr-white-container",
+          "title": "Mr. White",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "mr-white-container": [
+        {
+          "type": "webview",
+          "id": "mr-white.gameView",
+          "name": "Mr. White",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Mr. White",
+      "properties": {
+        "mrWhite.serverUrl": {
+          "type": "string",
+          "default": "wss://vsmrwhite-server-production.up.railway.app",
+          "description": "WebSocket server URL for the Mr. White game server"
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "mr-white.login",
+        "title": "Login with GitHub",
+        "category": "Mr. White"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build:all",
+    "build:extension": "webpack --mode production --config webpack.config.js",
+    "build:webview": "webpack --mode production --config webpack.webview.js",
+    "build:all": "npm run build:extension && npm run build:webview",
+    "watch": "webpack --watch --config webpack.config.js",
+    "watch:webview": "webpack --watch --config webpack.webview.js",
+    "lint": "eslint src webview-ui/src"
+  },
+  "devDependencies": {
+    "@types/node": "20.x",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@types/vscode": "^1.85.0",
+    "@typescript-eslint/eslint-plugin": "^7.0.0",
+    "@typescript-eslint/parser": "^7.0.0",
+    "css-loader": "^6.10.0",
+    "style-loader": "^3.3.4",
+    "ts-loader": "^9.5.1",
+    "typescript": "^5.4.0",
+    "webpack": "^5.91.0",
+    "webpack-cli": "^5.1.4"
+  },
+  "dependencies": {
+    "react": "^18.3.0",
+    "react-dom": "^18.3.0"
+  }
+}
