@@ -323,6 +323,7 @@ export default function App() {
         user={user!}
         room={room!}
         gameState={gameState}
+        setGameState={setGameState}
         onSendMessage={(msg) => send({ type: "chat", message: msg })}
         onTypingStart={() => send({ type: "typing_start" })}
         onTypingStop={() => send({ type: "typing_stop" })}
