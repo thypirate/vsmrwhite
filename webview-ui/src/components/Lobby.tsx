@@ -24,8 +24,7 @@ export default function Lobby({
 }: LobbyProps) {
   const [joinCode, setJoinCode] = useState("");
   const isHost = room?.hostId === user.id;
-  // const canStart = !!room && room.players.length >= 3 && isHost;
-  const canStart = !!room && isHost;
+  const canStart = !!room && room.players.length >= 3 && isHost;
 
   // update player join lobby
   React.useEffect(() => {}, [room]);

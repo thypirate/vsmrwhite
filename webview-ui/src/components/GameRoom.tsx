@@ -56,19 +56,27 @@ export default function GameRoom({
 
   // Reset vote indicator when phase changes
   useEffect(() => {
-    if (phase === 'result'){
-        setTimeout(() => {
+    if (phase === "result") {
+      // Automatically advance from result to next round after a delay
+      setTimeout(() => {
         setGameState((prev) => ({
-            ...prev,
-            phase: "start",
-          }));
-      }, 5000);
+          ...prev,
+          phase: "start",
+        }));
+      }, 8000);
     }
     setVoted(null);
   }, [phase]);
 
   //update player list when room changes
   useEffect(() => {
+    // if player is disconnected during vote phase, reset vote to prevent stuck votes
+    if (phase === "vote") {
+      setGameState((prev) => ({
+        ...prev,
+        phase: "vote",
+      }));
+    }
     setVoted(null);
   }, [room.players]);
 
@@ -205,7 +213,8 @@ export default function GameRoom({
       </div>
 
       {/* Mr. White guess input (shown after being eliminated) */}
-      {isMrWhite  && isMrWhiteRevealed &&
+      {isMrWhite &&
+        isMrWhiteRevealed &&
         eliminatedPlayer?.id === user.id &&
         !winner && (
           <div className="guess-zone">
@@ -279,7 +288,8 @@ function PlayerChip({
   voterIsAlive: boolean;
   onVote: (id: string) => void;
 }) {
-  const canVote = phase === "vote" && !isMe && player.isAlive && !voted && voterIsAlive;
+  const canVote =
+    phase === "vote" && !isMe && player.isAlive && !voted && voterIsAlive;
   const isVoted = voted === player.id;
 
   return (
