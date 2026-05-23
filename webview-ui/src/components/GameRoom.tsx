@@ -90,7 +90,7 @@ export default function GameRoom({
       clearInterval(voteIntervalRef.current);
       voteIntervalRef.current = null;
     }
-    if (phase === "vote") {
+    if (phase === "vote" || phase === "start") {
       setVoteTimeLeft(30);
       voteIntervalRef.current = setInterval(() => {
         setVoteTimeLeft((prev) => {
@@ -189,17 +189,19 @@ export default function GameRoom({
         )}
       </div>
 
-      {phase === "vote" && <BurningFuse durationSec={30} />}
+      {(phase === "vote" || phase === "start") &&
+        voteTimeLeft !== null &&
+        voteTimeLeft > 0 && <BurningFuse durationSec={voteTimeLeft} />}
 
       {/* Phase bar */}
-      {phase === "vote" && (
+      {/*phase === "vote" && (
         <div className="phase-bar vote-phase">
           <strong>Voting</strong> — tap a player to cast your vote
           {voteTimeLeft !== null && voteTimeLeft > 0 && (
             <span className="vote-countdown">{voteTimeLeft}s</span>
           )}
         </div>
-      )}
+      )*/}
       {phase === "result" && eliminatedPlayer && (
         <div
           className={`phase-bar result-phase ${isMrWhiteRevealed ? "caught" : "wrong"}`}
@@ -307,22 +309,24 @@ export default function GameRoom({
               Start Vote
             </button>
           )}
-          <div className="input-row">
-            <input
-              className="input"
-              value={input}
-              onChange={handleInputChange}
-              onKeyDown={(e) => e.key === "Enter" && handleSend()}
-              placeholder="Give a clue…"
-            />
-            <button
-              className="btn-primary"
-              onClick={handleSend}
-              disabled={!input.trim()}
-            >
-              Send
-            </button>
-          </div>
+          {voteTimeLeft && voteTimeLeft > 0 && (
+            <div className="input-row">
+              <input
+                className="input"
+                value={input}
+                onChange={handleInputChange}
+                onKeyDown={(e) => e.key === "Enter" && handleSend()}
+                placeholder="Give a clue…"
+              />
+              <button
+                className="btn-primary"
+                onClick={handleSend}
+                disabled={!input.trim()}
+              >
+                Send
+              </button>
+            </div>
+          )}
         </div>
       ) : null}
     </div>
