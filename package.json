@@ -37,7 +37,7 @@
       "properties": {
         "mrWhite.serverUrl": {
           "type": "string",
-          "default": "wss://vsmrwhite-server-production.up.railway.app",
+          "default": "wss://vsmrwhite-server.up.railway.app",
           "description": "WebSocket server URL for the Mr. White game server"
         }
       }

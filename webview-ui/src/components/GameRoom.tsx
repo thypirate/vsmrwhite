@@ -44,8 +44,11 @@ export default function GameRoom({
   const [guessInput, setGuessInput] = useState("");
   const [voted, setVoted] = useState<string | null>(null);
   const [isTyping, setIsTyping] = useState(false);
+  const [voteTimeLeft, setVoteTimeLeft] = useState<number | null>(null);
+  const [guessSent, setGuessSent] = useState(false);
 
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const voteIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const isHost = room.hostId === user.id;
   const isAlive = room.players.find((p) => p.id === user.id)?.isAlive ?? true;
@@ -62,8 +65,9 @@ export default function GameRoom({
         setGameState((prev) => ({
           ...prev,
           phase: "start",
+          round: prev.round + 1,
         }));
-      }, 8000);
+      }, 6000);
     }
     setVoted(null);
   }, [phase]);
@@ -79,6 +83,37 @@ export default function GameRoom({
     }
     setVoted(null);
   }, [room.players]);
+
+  // Vote countdown
+  useEffect(() => {
+    if (voteIntervalRef.current) {
+      clearInterval(voteIntervalRef.current);
+      voteIntervalRef.current = null;
+    }
+    if (phase === "vote") {
+      setVoteTimeLeft(30);
+      voteIntervalRef.current = setInterval(() => {
+        setVoteTimeLeft((prev) => {
+          if (prev === null || prev <= 1) {
+            clearInterval(voteIntervalRef.current!);
+            voteIntervalRef.current = null;
+            return 0;
+          }
+          return prev - 1;
+        });
+      }, 1000);
+    } else {
+      setVoteTimeLeft(null);
+    }
+    return () => {
+      if (voteIntervalRef.current) clearInterval(voteIntervalRef.current);
+    };
+  }, [phase]);
+
+  // Reset guessSent on new round
+  useEffect(() => {
+    setGuessSent(false);
+  }, [gameState.round]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setInput(e.target.value);
@@ -154,10 +189,15 @@ export default function GameRoom({
         )}
       </div>
 
+      {phase === "vote" && <BurningFuse durationSec={30} />}
+
       {/* Phase bar */}
       {phase === "vote" && (
         <div className="phase-bar vote-phase">
           <strong>Voting</strong> — tap a player to cast your vote
+          {voteTimeLeft !== null && voteTimeLeft > 0 && (
+            <span className="vote-countdown">{voteTimeLeft}s</span>
+          )}
         </div>
       )}
       {phase === "result" && eliminatedPlayer && (
@@ -218,33 +258,49 @@ export default function GameRoom({
         eliminatedPlayer?.id === user.id &&
         !winner && (
           <div className="guess-zone">
-            <p>You were caught! Guess the word to win:</p>
-            <div className="input-row">
-              <input
-                className="input"
-                value={guessInput}
-                onChange={(e) => setGuessInput(e.target.value)}
-                onKeyDown={(e) =>
-                  e.key === "Enter" &&
-                  guessInput.trim() &&
-                  onGuessWord(guessInput.trim())
-                }
-                placeholder="Your guess…"
-                autoFocus
-              />
-              <button
-                className="btn-primary"
-                onClick={() => onGuessWord(guessInput.trim())}
-                disabled={!guessInput.trim()}
-              >
-                Guess
-              </button>
-            </div>
+            {guessSent ? (
+              <p className="hint">Guess submitted — waiting for result…</p>
+            ) : (
+              <>
+                <p>You were caught! Guess the word to win:</p>
+                <div className="input-row">
+                  <input
+                    className="input"
+                    value={guessInput}
+                    onChange={(e) => setGuessInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && guessInput.trim()) {
+                        setGuessSent(true);
+                        onGuessWord(guessInput.trim());
+                      }
+                    }}
+                    placeholder="Your guess…"
+                    autoFocus
+                  />
+                  <button
+                    className="btn-primary"
+                    onClick={() => {
+                      if (guessInput.trim()) {
+                        setGuessSent(true);
+                        onGuessWord(guessInput.trim());
+                      }
+                    }}
+                    disabled={!guessInput.trim()}
+                  >
+                    Guess
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         )}
 
-      {/* Chat input (start phase only) */}
-      {phase === "start" && (
+      {/* Chat input */}
+      {phase === "vote" ? (
+        <div className="chat-blocked">
+          <span>Chat blocked during voting</span>
+        </div>
+      ) : phase === "start" && isAlive ? (
         <div className="chat-input-area">
           {isHost && (
             <button className="btn-small btn-warning" onClick={onStartVote}>
@@ -264,11 +320,67 @@ export default function GameRoom({
               onClick={handleSend}
               disabled={!input.trim()}
             >
-              ↑
+              Send
             </button>
           </div>
         </div>
-      )}
+      ) : null}
+    </div>
+  );
+}
+
+function BurningFuse({ durationSec = 60 }: { durationSec?: number }) {
+  return (
+    <div
+      className="fuse-wrap"
+      style={{ "--fuse-dur": `${durationSec}s` } as React.CSSProperties}
+    >
+      <div className="fuse-label">Round Timer</div>
+      <div className="fuse-track">
+        <div className="fuse-charred" />
+        <div className="fuse-ember">
+          <span
+            className="fuse-spark"
+            style={
+              {
+                "--sx": "-9px",
+                "--sy": "-16px",
+                "--sd": "0s",
+              } as React.CSSProperties
+            }
+          />
+          <span
+            className="fuse-spark"
+            style={
+              {
+                "--sx": "7px",
+                "--sy": "-19px",
+                "--sd": "0.18s",
+              } as React.CSSProperties
+            }
+          />
+          <span
+            className="fuse-spark"
+            style={
+              {
+                "--sx": "-2px",
+                "--sy": "-14px",
+                "--sd": "0.35s",
+              } as React.CSSProperties
+            }
+          />
+          <span
+            className="fuse-spark"
+            style={
+              {
+                "--sx": "11px",
+                "--sy": "-13px",
+                "--sd": "0.08s",
+              } as React.CSSProperties
+            }
+          />
+        </div>
+      </div>
     </div>
   );
 }

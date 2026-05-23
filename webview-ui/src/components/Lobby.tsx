@@ -5,22 +5,26 @@ interface LobbyProps {
   user: User;
   room: Room | null;
   error: string | null;
+  language: "pt" | "en";
   onCreateRoom: () => void;
   onJoinRoom: (code: string) => void;
   onLeaveRoom: () => void;
   onStartGame: () => void;
   onLogout: () => void;
+  onLanguageChange: (lang: "pt" | "en") => void;
 }
 
 export default function Lobby({
   user,
   room,
   error,
+  language,
   onCreateRoom,
   onJoinRoom,
   onLeaveRoom,
   onStartGame,
   onLogout,
+  onLanguageChange,
 }: LobbyProps) {
   const [joinCode, setJoinCode] = useState("");
   const isHost = room?.hostId === user.id;
@@ -36,6 +40,12 @@ export default function Lobby({
           <img src={user.avatarUrl} alt={user.username} className="avatar-sm" />
           <span>{user.username}</span>
         </div>
+        <button
+          className="btn-ghost"
+          onClick={() => onLanguageChange(language === "pt" ? "en" : "pt")}
+        >
+          {language === "pt" ? "PT" : "EN"}
+        </button>
         <button className="btn-ghost" onClick={onLogout}>
           Sign out
         </button>
@@ -46,12 +56,12 @@ export default function Lobby({
       {!room ? (
         <div className="lobby-actions">
           <h2>Play Mr. White</h2>
-          {/* <button className="btn-primary full-width" onClick={onCreateRoom}>
+          <button className="btn-primary full-width" onClick={onCreateRoom}>
             Create Room
-          </button> */}
-          {/* <div className="divider">
+          </button>
+          <div className="divider">
             <span>or join one</span>
-          </div>*/}
+          </div>
           <div className="join-row">
             <input
               className="input"

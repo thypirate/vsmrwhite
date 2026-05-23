@@ -35,6 +35,7 @@ export default function App() {
   const [gameState, setGameState] = useState<GameState>(DEFAULT_GAME_STATE);
   const [status, setStatus] = useState<ConnectionStatus>("disconnected");
   const [error, setError] = useState<string | null>(null);
+  const [language, setLanguage] = useState<"pt" | "en">("pt");
 
   const wsRef = useRef<WebSocket | null>(null);
   const tokenRef = useRef<string | null>(null);
@@ -72,7 +73,7 @@ export default function App() {
     }
 
     setStatus("connecting");
-    const url = window.__SERVER_URL__ || "ws://localhost:3002";
+    const url = window.__SERVER_URL__ || "ws://localhost:3001";
     const ws = new WebSocket(url);
     wsRef.current = ws;
 
@@ -81,7 +82,7 @@ export default function App() {
       if (wsRef.current === ws) {
         ws.close();
         setStatus("error");
-        setError("Connection timed out. Is the server running on " + url + "?");
+        setError("Connection timed out");
         setView("login");
         tokenRef.current = null;
       }
@@ -111,7 +112,7 @@ export default function App() {
           setStatus("error");
           setError(msg.message as string);
           setView("login");
-          tokenRef.current = null; // stop reconnect loop
+          tokenRef.current = null;
           break;
 
         case "room_joined":
@@ -127,19 +128,6 @@ export default function App() {
             round: msg.round as number,
             word: msg.word as string | null,
             isMrWhite: msg.isMrWhite as boolean,
-          });
-          setView("game");
-          break;
-
-        case "game_rejoined":
-          setRoom(msg.room as Room);
-          setGameState({
-            ...DEFAULT_GAME_STATE,
-            phase: "start",
-            round: msg.round as number,
-            word: msg.word as string | null,
-            isMrWhite: msg.isMrWhite as boolean,
-            messages: msg.messages as GameState["messages"],
           });
           setView("game");
           break;
@@ -208,9 +196,7 @@ export default function App() {
     ws.onerror = () => {
       clearAuthTimeout();
       setStatus("error");
-      setError(
-        "Cannot reach the game server at " + url + ". Make sure it is running.",
-      );
+      setError("Cannot reach the game server. Make sure it is running.");
       // Always go back to login so the user isn't stuck on a spinner
       setView("login");
       tokenRef.current = null; // stop reconnect loop
@@ -295,16 +281,14 @@ export default function App() {
       <Lobby
         user={user!}
         room={room}
-        onCreateRoom={() => send({ type: "create_room" })}
+        onCreateRoom={() => send({ type: "create_room", lang: language })}
         onJoinRoom={(code) => send({ type: "join_room", roomCode: code })}
         onLeaveRoom={() => {
-
           send({ type: "leave_room" });
           setRoom(null);
         }}
         onStartGame={() => send({ type: "start_game" })}
         onLogout={() => {
-
           wsRef.current?.close();
           tokenRef.current = null;
           vscode.postMessage({ type: "logout" });
@@ -313,6 +297,8 @@ export default function App() {
           setRoom(null);
         }}
         error={error}
+        language={language}
+        onLanguageChange={(lang) => setLanguage(lang)}
       />
     );
   }
@@ -331,7 +317,6 @@ export default function App() {
         onGuessWord={(word) => send({ type: "guess_word", word })}
         onStartVote={() => send({ type: "start_vote" })}
         onBackToLobby={() => {
-
           send({ type: "leave_room" });
           setRoom(null);
           setView("lobby");

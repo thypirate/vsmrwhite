@@ -11,13 +11,9 @@ export class GamePanelProvider implements vscode.WebviewViewProvider {
 
   public resolveWebviewView(webviewView: vscode.WebviewView) {
     this._view = webviewView;
-
     const serverUrl = vscode.workspace
       .getConfiguration("mrWhite")
-      .get<string>(
-        "serverUrl",
-        "wss://vsmrwhite-server-production.up.railway.app",
-      );
+      .get<string>("serverUrl", "wss://vsmrwhite-server.up.railway.app");
 
     webviewView.webview.options = {
       enableScripts: true,
