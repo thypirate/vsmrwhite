@@ -74,6 +74,19 @@ export default function GameRoom({
     setVoted(null);
   }, [phase]);
 
+  //if isMrWhiteRevealed use the votetimer for guess input, if timer is up and guess is not sent, civilians win, so show guess input as disabled with hint
+  useEffect(() => {
+    if (isMrWhiteRevealed && isMrWhite && !guessSent) {
+      setVoteTimeLeft(gameState.timerDuration);
+      const timer = setTimeout(() => {
+        if (!guessSent) {
+          setGuessSent(true);
+        }
+      }, gameState.timerDuration * 1000);
+      return () => clearTimeout(timer);
+    }
+  }, [isMrWhiteRevealed, isMrWhite, gameState.timerDuration, guessSent]);
+
   //update player list when room changes
   useEffect(() => {
     // if player is disconnected during vote phase, reset vote to prevent stuck votes
@@ -196,17 +209,10 @@ export default function GameRoom({
 
       {(phase === "vote" || phase === "start") &&
         voteTimeLeft !== null &&
-        voteTimeLeft > 0 && <BurningFuse key={fuseKey} durationSec={fuseDuration} />}
+        voteTimeLeft > 0 && (
+          <BurningFuse key={fuseKey} durationSec={fuseDuration} />
+        )}
 
-      {/* Phase bar */}
-      {/*phase === "vote" && (
-        <div className="phase-bar vote-phase">
-          <strong>Voting</strong> — tap a player to cast your vote
-          {voteTimeLeft !== null && voteTimeLeft > 0 && (
-            <span className="vote-countdown">{voteTimeLeft}s</span>
-          )}
-        </div>
-      )*/}
       {phase === "result" && eliminatedPlayer && (
         <div
           className={`phase-bar result-phase ${isMrWhiteRevealed ? "caught" : "wrong"}`}
@@ -303,11 +309,7 @@ export default function GameRoom({
         )}
 
       {/* Chat input */}
-      {phase === "vote" ? (
-        <div className="chat-blocked">
-          <span>Chat blocked during voting</span>
-        </div>
-      ) : phase === "start" && isAlive ? (
+      {phase === "start" && isAlive ? (
         <div className="chat-input-area">
           {isHost && (
             <button className="btn-small btn-warning" onClick={onStartVote}>
