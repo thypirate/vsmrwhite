@@ -3,7 +3,7 @@
   "displayName": "Mr. White",
   "description": "A social deduction game as a VS Code Extension — find Mr. White before it's too late",
   "publisher": "guypirate",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "engines": {
     "vscode": "^1.85.0"
   },
