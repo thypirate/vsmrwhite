@@ -46,6 +46,7 @@ export interface GameState {
   isMrWhiteRevealed: boolean;
   winner: "civilians" | "mr_white" | null;
   revealedWord: string | null;
+  timerDuration: number;
 }
 
 export type AppView = "loading" | "login" | "lobby" | "game";

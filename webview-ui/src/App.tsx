@@ -26,6 +26,7 @@ const DEFAULT_GAME_STATE: GameState = {
   isMrWhiteRevealed: false,
   winner: null,
   revealedWord: null,
+  timerDuration: 40,
 };
 
 export default function App() {
@@ -128,6 +129,7 @@ export default function App() {
             round: msg.round as number,
             word: msg.word as string | null,
             isMrWhite: msg.isMrWhite as boolean,
+            timerDuration: (msg.timerDuration as number) ?? 40,
           });
           setView("game");
           break;
@@ -163,7 +165,11 @@ export default function App() {
           break;
 
         case "vote_phase":
-          setGameState((prev) => ({ ...prev, phase: "vote" }));
+          setGameState((prev) => ({
+            ...prev,
+            phase: "vote",
+            timerDuration: (msg.timerDuration as number) ?? 60,
+          }));
           break;
 
         case "vote_result":

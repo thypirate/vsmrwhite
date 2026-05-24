@@ -45,6 +45,8 @@ export default function GameRoom({
   const [voted, setVoted] = useState<string | null>(null);
   const [isTyping, setIsTyping] = useState(false);
   const [voteTimeLeft, setVoteTimeLeft] = useState<number | null>(null);
+  const [fuseDuration, setFuseDuration] = useState<number>(40);
+  const [fuseKey, setFuseKey] = useState(0);
   const [guessSent, setGuessSent] = useState(false);
 
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -84,14 +86,17 @@ export default function GameRoom({
     setVoted(null);
   }, [room.players]);
 
-  // Vote countdown
+  // Phase countdown — seeded with server-provided duration
   useEffect(() => {
     if (voteIntervalRef.current) {
       clearInterval(voteIntervalRef.current);
       voteIntervalRef.current = null;
     }
     if (phase === "vote" || phase === "start") {
-      setVoteTimeLeft(30);
+      const duration = gameState.timerDuration;
+      setFuseDuration(duration);
+      setFuseKey((k) => k + 1);
+      setVoteTimeLeft(duration);
       voteIntervalRef.current = setInterval(() => {
         setVoteTimeLeft((prev) => {
           if (prev === null || prev <= 1) {
@@ -108,7 +113,7 @@ export default function GameRoom({
     return () => {
       if (voteIntervalRef.current) clearInterval(voteIntervalRef.current);
     };
-  }, [phase]);
+  }, [phase, gameState.timerDuration]);
 
   // Reset guessSent on new round
   useEffect(() => {
@@ -191,7 +196,7 @@ export default function GameRoom({
 
       {(phase === "vote" || phase === "start") &&
         voteTimeLeft !== null &&
-        voteTimeLeft > 0 && <BurningFuse durationSec={voteTimeLeft} />}
+        voteTimeLeft > 0 && <BurningFuse key={fuseKey} durationSec={fuseDuration} />}
 
       {/* Phase bar */}
       {/*phase === "vote" && (
