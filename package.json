@@ -3,13 +3,13 @@
   "displayName": "Mr. White",
   "description": "A social deduction game as a VS Code Extension — find Mr. White before it's too late",
   "publisher": "guypirate",
-  "version": "0.0.9",
+  "version": "0.0.10",
   "engines": {
     "vscode": "^1.85.0"
   },
   "repository": {
     "type": "git",
-    "url": ""
+    "url": "https://github.com/thypirate/vsmrwhite"
   },
   "categories": [
     "Other"
@@ -41,7 +41,7 @@
       "properties": {
         "mrWhite.serverUrl": {
           "type": "string",
-          "default": "wss://name-of-your-server",
+          "default": "wss://vsmrwhite-server.up.railway.app",
           "description": "WebSocket server URL for the Mr. White game server"
         }
       }
