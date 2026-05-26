@@ -540,3 +540,52 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
 .game-over-card h2 { font-size: 20px; font-weight: 700; }
 .go-result { font-size: 13px; color: var(--vscode-descriptionForeground); }
 .go-word { font-size: 13px; }
+
+/* ─── Leaderboard ────────────────────────────────────── */
+.leaderboard { display: flex; flex-direction: column; gap: 8px; }
+
+.leaderboard-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0;
+  color: var(--vscode-descriptionForeground);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.leaderboard-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.leaderboard-table th {
+  text-align: left;
+  padding: 4px 6px;
+  color: var(--vscode-descriptionForeground);
+  font-weight: 500;
+  border-bottom: 1px solid var(--vscode-widget-border, #3c3c3c);
+}
+
+.leaderboard-table td {
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--vscode-widget-border, #3c3c3c);
+  white-space: nowrap;
+}
+
+.leaderboard-table tr:last-child td { border-bottom: none; }
+
+.leaderboard-rank {
+  color: var(--vscode-descriptionForeground);
+  width: 24px;
+}
+
+.leaderboard-player {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.leaderboard-me td,
+.leaderboard-me { background: var(--vscode-list-activeSelectionBackground, #094771); }

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { vscode } from "./vscode";
-import { User, Room, GameState, AppView } from "./types";
+import { User, Room, GameState, AppView, LeaderboardEntry } from "./types";
 import Login from "./components/Login";
 import Lobby from "./components/Lobby";
 import GameRoom from "./components/GameRoom";
@@ -37,6 +37,7 @@ export default function App() {
   const [status, setStatus] = useState<ConnectionStatus>("disconnected");
   const [error, setError] = useState<string | null>(null);
   const [language, setLanguage] = useState<"pt" | "en">("pt");
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const tokenRef = useRef<string | null>(null);
@@ -44,6 +45,11 @@ export default function App() {
   const authTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Always-current view for use inside stale closures (ws callbacks)
   const viewRef = useRef<AppView>("loading");
+  const send = useRef((msg: object) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(msg));
+    }
+  });
 
   useEffect(() => {
     viewRef.current = view;
@@ -56,13 +62,7 @@ export default function App() {
     }
   };
 
-  const send = useCallback((msg: object) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify(msg));
-    }
-  }, []);
-
-  const connect = useCallback((token: string) => {
+  const connect = useRef((token: string) => {
     if (reconnectTimer.current) {
       clearTimeout(reconnectTimer.current);
       reconnectTimer.current = null;
@@ -193,6 +193,10 @@ export default function App() {
           }));
           break;
 
+        case "leaderboard_data":
+          setLeaderboard(msg.leaderboard as LeaderboardEntry[]);
+          break;
+
         case "error":
           setError(msg.message as string);
           break;
@@ -220,11 +224,11 @@ export default function App() {
         currentView !== "loading"
       ) {
         reconnectTimer.current = setTimeout(() => {
-          if (tokenRef.current) connect(tokenRef.current);
+          if (tokenRef.current) connect.current(tokenRef.current);
         }, 3000);
       }
     };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  });
 
   // Listen for the GitHub token sent by the VS Code extension
   useEffect(() => {
@@ -232,7 +236,7 @@ export default function App() {
       const msg = event.data as Record<string, unknown>;
       if (msg.type === "github_token") {
         tokenRef.current = msg.token as string;
-        connect(msg.token as string);
+        connect.current(msg.token as string);
       }
       if (msg.type === "logged_out") {
         tokenRef.current = null;
@@ -244,6 +248,11 @@ export default function App() {
     window.addEventListener("message", handler);
     return () => window.removeEventListener("message", handler);
   }, [connect]);
+
+  // Fetch leaderboard each time we enter the lobby
+  useEffect(() => {
+    if (view === "lobby") send.current({ type: "get_leaderboard" });
+  }, [view, send]);
 
   // Fall back to login if no token arrives within 2s
   useEffect(() => {
@@ -287,13 +296,18 @@ export default function App() {
       <Lobby
         user={user!}
         room={room}
-        onCreateRoom={() => send({ type: "create_room", lang: language })}
-        onJoinRoom={(code) => send({ type: "join_room", roomCode: code })}
+        leaderboard={leaderboard}
+        onCreateRoom={() =>
+          send.current({ type: "create_room", lang: language })
+        }
+        onJoinRoom={(code) =>
+          send.current({ type: "join_room", roomCode: code })
+        }
         onLeaveRoom={() => {
-          send({ type: "leave_room" });
+          send.current({ type: "leave_room" });
           setRoom(null);
         }}
-        onStartGame={() => send({ type: "start_game" })}
+        onStartGame={() => send.current({ type: "start_game" })}
         onLogout={() => {
           wsRef.current?.close();
           tokenRef.current = null;
@@ -316,14 +330,14 @@ export default function App() {
         room={room!}
         gameState={gameState}
         setGameState={setGameState}
-        onSendMessage={(msg) => send({ type: "chat", message: msg })}
-        onTypingStart={() => send({ type: "typing_start" })}
-        onTypingStop={() => send({ type: "typing_stop" })}
-        onVote={(targetId) => send({ type: "vote", targetId })}
-        onGuessWord={(word) => send({ type: "guess_word", word })}
-        onStartVote={() => send({ type: "start_vote" })}
+        onSendMessage={(msg) => send.current({ type: "chat", message: msg })}
+        onTypingStart={() => send.current({ type: "typing_start" })}
+        onTypingStop={() => send.current({ type: "typing_stop" })}
+        onVote={(targetId) => send.current({ type: "vote", targetId })}
+        onGuessWord={(word) => send.current({ type: "guess_word", word })}
+        onStartVote={() => send.current({ type: "start_vote" })}
         onBackToLobby={() => {
-          send({ type: "leave_room" });
+          send.current({ type: "leave_room" });
           setRoom(null);
           setView("lobby");
         }}

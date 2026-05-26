@@ -1,9 +1,10 @@
 import React, { useState } from "react";
-import { User, Room } from "../types";
+import { User, Room, LeaderboardEntry } from "../types";
 
 interface LobbyProps {
   user: User;
   room: Room | null;
+  leaderboard: LeaderboardEntry[];
   error: string | null;
   language: "pt" | "en";
   onCreateRoom: () => void;
@@ -17,6 +18,7 @@ interface LobbyProps {
 export default function Lobby({
   user,
   room,
+  leaderboard,
   error,
   language,
   onCreateRoom,
@@ -54,39 +56,70 @@ export default function Lobby({
       {error && <div className="error-banner">{error}</div>}
 
       {!room ? (
-        <div className="lobby-actions">
-          <h2>Play Mr. White</h2>
-          <button className="btn-primary full-width" onClick={onCreateRoom}>
-            Create Room
-          </button>
-          <div className="divider">
-            <span>or join one</span>
-          </div>
-          <div className="join-row">
-            <input
-              className="input"
-              type="text"
-              placeholder="Room code"
-              value={joinCode}
-              onChange={(e) =>
-                setJoinCode(e.target.value.toUpperCase().slice(0, 12))
-              }
-              onKeyDown={(e) =>
-                e.key === "Enter" &&
-                joinCode.length >= 4 &&
-                onJoinRoom(joinCode)
-              }
-              maxLength={12}
-            />
-            <button
-              className="btn-secondary"
-              onClick={() => onJoinRoom(joinCode)}
-              disabled={joinCode.length < 4}
-            >
-              Join
+        <>
+          <div className="lobby-actions">
+            <h2>Play Mr. White</h2>
+            <button className="btn-primary full-width" onClick={onCreateRoom}>
+              Create Room
             </button>
+            <div className="divider">
+              <span>or join one</span>
+            </div>
+            <div className="join-row">
+              <input
+                className="input"
+                type="text"
+                placeholder="Room code"
+                value={joinCode}
+                onChange={(e) =>
+                  setJoinCode(e.target.value.toUpperCase().slice(0, 12))
+                }
+                onKeyDown={(e) =>
+                  e.key === "Enter" &&
+                  joinCode.length >= 4 &&
+                  onJoinRoom(joinCode)
+                }
+                maxLength={12}
+              />
+              <button
+                className="btn-secondary"
+                onClick={() => onJoinRoom(joinCode)}
+                disabled={joinCode.length < 4}
+              >
+                Join
+              </button>
+            </div>
           </div>
-        </div>
+
+          {leaderboard.length > 0 && (
+            <div className="leaderboard">
+              <h3 className="leaderboard-title">Top 10</h3>
+              <table className="leaderboard-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Player</th>
+                    <th>Wins</th>
+                    <th>Games</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {leaderboard.slice(0, 10).map((entry, i) => (
+                    <tr key={entry.githubId} className={entry.githubId === user.githubId ? "leaderboard-me" : ""}>
+                      <td className="leaderboard-rank">{i + 1}</td>
+                      <td className="leaderboard-player">
+                        <img src={entry.avatarUrl} alt={entry.username} className="avatar-xs" />
+                        <span>{entry.username}</span>
+                      </td>
+                      <td>{entry.totalWins}</td>
+                      <td className="muted">{entry.gamesPlayed}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
       ) : (
         <div className="room-view">
           <div className="room-code-row">

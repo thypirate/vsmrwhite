@@ -49,4 +49,14 @@ export interface GameState {
   timerDuration: number;
 }
 
+export interface LeaderboardEntry {
+  githubId: string;
+  username: string;
+  avatarUrl: string;
+  gamesPlayed: number;
+  gamesWonAsCivilian: number;
+  gamesWonAsMrWhite: number;
+  totalWins: number;
+}
+
 export type AppView = "loading" | "login" | "lobby" | "game";
