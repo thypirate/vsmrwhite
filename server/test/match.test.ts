@@ -207,6 +207,48 @@ async function patchGame(
   });
 }
 
+async function setRoomAlarm(code: string, alarmAt: number): Promise<void> {
+  await runInDurableObject(roomStub(code), (_instance, state) =>
+    state.storage.setAlarm(alarmAt),
+  );
+}
+
+const SCORE_GATE_ENTERED_KEY = "test-scoreboard-gate-entered";
+const SCORE_GATE_RELEASE_KEY = "test-scoreboard-gate-release";
+const SCORE_GATE_DONE_KEY = "test-scoreboard-gate-done";
+
+async function waitForScoreboardGate(ctx: DurableObjectState): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  ctx.storage.kv.put(SCORE_GATE_ENTERED_KEY, true);
+  while (ctx.storage.kv.get(SCORE_GATE_RELEASE_KEY) !== true) {
+    if (Date.now() > deadline) throw new Error("scoreboard gate timed out");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  ctx.storage.kv.put(SCORE_GATE_DONE_KEY, true);
+}
+
+async function waitForScoreboardGateEntered(code: string): Promise<void> {
+  await until(async () => {
+    return await runInDurableObject(roomStub(code), (_instance, state) =>
+      state.storage.kv.get(SCORE_GATE_ENTERED_KEY) === true,
+    );
+  }, "scoreboard gate entered");
+}
+
+async function waitForScoreboardGateDone(code: string): Promise<void> {
+  await until(async () => {
+    return await runInDurableObject(roomStub(code), (_instance, state) =>
+      state.storage.kv.get(SCORE_GATE_DONE_KEY) === true,
+    );
+  }, "scoreboard gate finished");
+}
+
+async function releaseScoreboardGate(code: string): Promise<void> {
+  await runInDurableObject(roomStub(code), (_instance, state) => {
+    state.storage.kv.put(SCORE_GATE_RELEASE_KEY, true);
+  });
+}
+
 async function join(code: string, id: number): Promise<Client> {
   const client = await connectRoom(code);
   auth(client, `tok-${id}`);
@@ -452,17 +494,6 @@ async function installScoreboard(
     } as unknown as Env["SCOREBOARD"];
     room.env = { ...room.env, SCOREBOARD: fake };
   });
-}
-
-function deferred<T = void>(): {
-  promise: Promise<T>;
-  resolve: (value: T | PromiseLike<T>) => void;
-} {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  const promise = new Promise<T>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
 }
 
 async function playToFinished(
@@ -1399,6 +1430,15 @@ describe("Room match alarms and delivery", () => {
     });
     await waitForSnapshot(whiteClient, (s) => s.phase === "guess");
 
+    // Pin the alarm far in the future while the test drives the deadline
+    // backwards. This prevents the real alarm from winning the race under
+    // load; runDurableObjectAlarm still executes the due handler immediately.
+    const pinnedGuessDeadline = Date.now() + 10 * 60_000;
+    await patchGame(code, (game) => {
+      game.deadline = pinnedGuessDeadline;
+    });
+    await setRoomAlarm(code, pinnedGuessDeadline);
+
     // Both living civilians drop; the eliminated White stays connected as a
     // spectator, so a deadline long past deadline + 60 s still times out to
     // a civilian win instead of abandoning.
@@ -1767,6 +1807,7 @@ describe("Room score delivery", () => {
       const { record } = await readRoom(code);
       return (
         calls >= 1 &&
+        firstResult !== null &&
         record !== undefined &&
         record.game.scoreRetryAt !== null &&
         record.game.scoreRetryAt > (record.game.endedAt ?? 0) + 30_000
@@ -1935,6 +1976,10 @@ describe("Room score delivery", () => {
     await patchGame(code, (game) => {
       game.cleanupAt = Date.now() - 1;
     });
+    // Keep the runtime alarm from firing independently before the explicit
+    // alarm helper; the helper removes this far-future alarm and runs the due
+    // cleanup handler now.
+    await setRoomAlarm(code, Date.now() + 10 * 60_000);
     expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
     stored = await readRoom(code);
     expect(stored.record).toBeUndefined();
@@ -1958,16 +2003,13 @@ describe("Room score delivery", () => {
     mockGithub();
     const ids: [number, number, number] = [1501, 1502, 1503];
     await createRoom(code, ids[0]);
-    const entered = deferred();
-    const gate = deferred();
-    await installScoreboard(code, () => async () => {
-      entered.resolve();
-      await gate.promise;
+    await installScoreboard(code, (ctx) => async () => {
+      await waitForScoreboardGate(ctx);
       return { ok: true, duplicate: false };
     });
 
     const finished = await playToFinished(code, ids);
-    await entered.promise;
+    await waitForScoreboardGateEntered(code);
     for (const id of ids) finished.clients[id].ws.close(1000, "drop");
     await until(async () => {
       const { record } = await readRoom(code);
@@ -1980,7 +2022,7 @@ describe("Room score delivery", () => {
     const cleanupAt = during.record!.game.cleanupAt!;
     expect(during.record?.game.scoreRetryAt).not.toBeNull();
 
-    gate.resolve();
+    await releaseScoreboardGate(code);
     await until(async () => {
       const { record } = await readRoom(code);
       return record?.game.scoreRetryAt === null;
@@ -2005,25 +2047,21 @@ describe("Room score delivery", () => {
     mockGithub();
     const ids: [number, number, number] = [1601, 1602, 1603];
     await createRoom(code, ids[0]);
-    const entered = deferred();
-    const gate = deferred();
-    await installScoreboard(code, () => async () => {
-      entered.resolve();
-      await gate.promise;
+    await installScoreboard(code, (ctx) => async () => {
+      await waitForScoreboardGate(ctx);
       return { ok: true, duplicate: false };
     });
 
     await playToFinished(code, ids);
-    await entered.promise;
+    await waitForScoreboardGateEntered(code);
     let moved = 0;
     await patchGame(code, (game) => {
       moved = (game.scoreRetryAt ?? 0) + 5000;
       game.scoreRetryAt = moved;
     });
-    gate.resolve();
-    // Let the stale response finish and confirm the newer reservation and
-    // its cleanup state were not overwritten.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await releaseScoreboardGate(code);
+    await waitForScoreboardGateDone(code);
+    // The stale response must not overwrite the newer reservation.
     const after = await readRoom(code);
     expect(after.record?.game.status).toBe("finished");
     expect(after.record?.game.scoreRetryAt).toBe(moved);
