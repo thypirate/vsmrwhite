@@ -890,6 +890,21 @@ describe("Room sockets and seats", () => {
     expect(after.alarm).toBeNull();
   });
 
+  it("uses the fixed close reason without echoing peer text", async () => {
+    const code = freshCode();
+    mockGithub();
+    await createRoom(code, 603);
+    const client = await join(code, 603);
+    const marker = "MARKER-CLOSE-REASON-ROUND2";
+
+    client.ws.close(1000, marker);
+    const close = await client.waitForClose();
+
+    expect(close.code).toBe(1000);
+    expect(close.reason).toBe("closed");
+    expect(close.reason).not.toContain(marker);
+  });
+
   it("unbinds only the seat whose socket reports an error", async () => {
     const code = freshCode();
     mockGithub();

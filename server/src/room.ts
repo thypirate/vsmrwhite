@@ -1272,7 +1272,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
     async webSocketClose(
       ws: WebSocket,
       code: number,
-      reason: string,
+      _reason: string,
       _wasClean: boolean,
     ): Promise<void> {
       if (this.deleting) return;
@@ -1294,8 +1294,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         }
       }
       try {
-        if (validCloseCode(code)) ws.close(code, reason);
-        else ws.close();
+        ws.close(validCloseCode(code) ? code : 1000, "closed");
       } catch {
         // The close handshake may already be complete.
       }
