@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   CLOSE_CODE,
   type ClueView,
@@ -800,6 +800,100 @@ describe("event serializers", () => {
     expect(snapshot.clues).toHaveLength(200);
     expect(snapshot.clues[0].id).toBe("log-0");
     expect(snapshot.clues[199].id).toBe("log-199");
+  });
+
+  it("never writes synthetic clues, words, guesses or errors to logs", () => {
+    const markers = {
+      word: "LOG-WORD-MARKER-7Q2X",
+      guess: "LOG-GUESS-MARKER-9Z9Z",
+      clue: "LOG-CLUE-MARKER-55",
+    };
+    const runtimeConsole = (
+      globalThis as unknown as {
+        console: Record<
+          "log" | "info" | "warn" | "error" | "debug",
+          (...args: unknown[]) => void
+        >;
+      }
+    ).console;
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map(
+      (method) => vi.spyOn(runtimeConsole, method).mockImplementation(() => {}),
+    );
+    try {
+      const voting: GameState = JSON.parse(
+        JSON.stringify(FIXTURES.find((f) => f.name === "voting")!.state),
+      );
+      voting.word = markers.word;
+      voting.clues = [
+        { id: "log-clue", playerId: HOST_ID, text: markers.clue, at: NOW },
+      ];
+      for (const seat of voting.seats) {
+        snapshotFor(
+          voting,
+          { seatId: seat.id, connectionId: seat.connectionId! },
+          NOW,
+        );
+      }
+      buildClueEvent(voting, voting.clues[0]);
+      buildTypingEvent(voting, HOST_ID);
+      buildStopTypingEvent(HOST_ID);
+      buildError("guess_not_allowed");
+
+      // Engine clue handling with a synthetic marker.
+      const writing: GameState = JSON.parse(
+        JSON.stringify(FIXTURES.find((f) => f.name === "writing")!.state),
+      );
+      writing.word = markers.word;
+      const clueResult = handleEvent(
+        writing,
+        {
+          type: "clue",
+          seatId: HOST_ID,
+          connectionId: "conn-host",
+          clueId: "log-clue-2",
+          text: markers.clue,
+          matchId: writing.matchId,
+          round: writing.round,
+          phase: "writing",
+        },
+        { now: NOW, rng: () => 0 },
+      );
+      expect(clueResult.error).toBeUndefined();
+
+      // A synthetic guess and the final reveal also stay silent.
+      const guessResult = handleEvent(
+        voting,
+        {
+          type: "guess",
+          seatId: WHITE,
+          connectionId: "conn-white",
+          text: markers.guess,
+          matchId: voting.matchId,
+          round: voting.round,
+          phase: "voting",
+        },
+        { now: NOW, rng: () => 0 },
+      );
+      expect(guessResult.error).toBe("guess_not_allowed");
+
+      const finished: GameState = JSON.parse(
+        JSON.stringify(FIXTURES.find((f) => f.name.startsWith("finished"))!.state),
+      );
+      finished.word = markers.word;
+      buildGameEnd(finished);
+
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+        for (const call of spy.mock.calls) {
+          const text = JSON.stringify(call);
+          expect(text).not.toContain(markers.word);
+          expect(text).not.toContain(markers.guess);
+          expect(text).not.toContain(markers.clue);
+        }
+      }
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
   });
 });
 

@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SnapshotPhase } from "../../../shared/protocol";
 import {
-  ABANDON_GRACE_MS,
-  FINISHED_TTL_MS,
-  GUESS_MS,
-  RESULT_MS,
-  VOTING_MS,
-  WRITING_MS,
   createWaitingState,
   handleEvent,
   normalizeGuess,
@@ -309,7 +303,7 @@ describe("clues and typing", () => {
     expect(s.clues[199].id).toBe("c204");
   });
 
-  it("rejects clues and typing outside writing and from dead seats", () => {
+  it("rejects clues and typing outside writing", () => {
     const { state, ps } = makeWaiting(3);
     let s = startWithWhite(state, ps[0], "C");
     s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
@@ -327,6 +321,42 @@ describe("clues and typing", () => {
       31_000,
     );
     expect(typing.error).toBe("wrong_phase");
+  });
+
+  it("rejects clues and typing from a dead seat during writing", () => {
+    const { state, ps } = makeWaiting(4);
+    let s = startWithWhite(state, ps[0], "D");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
+    s = vote(s, ps[0], "B", 31_000);
+    s = vote(s, ps[1], "C", 32_000);
+    s = vote(s, ps[2], "B", 33_000);
+    s = vote(s, ps[3], "B", 34_000);
+    expect(s.lastResult?.eliminatedId).toBe("B");
+    expect(s.phase).toBe("result");
+    s = tickPast(s); // round 2 writing, B dead but still connected
+    expect(s.phase).toBe("writing");
+    expect(s.seats.find((seat) => seat.id === "B")?.alive).toBe(false);
+
+    const clue = trySend(
+      s,
+      {
+        type: "clue",
+        seatId: "B",
+        connectionId: ps[1].conn,
+        clueId: "dead-clue",
+        text: "ghost clue",
+      },
+      s.deadline! - 1_000,
+    );
+    expect(clue.error).toBe("not_alive");
+    expect(clue.state.clues.some((c) => c.id === "dead-clue")).toBe(false);
+
+    const typing = trySend(
+      s,
+      { type: "typing", seatId: "B", connectionId: ps[1].conn, active: true },
+      s.deadline! - 900,
+    );
+    expect(typing.error).toBe("not_alive");
   });
 });
 
@@ -406,7 +436,7 @@ describe("vote validation", () => {
       23_000,
     );
     expect(again.error).toBe("wrong_phase");
-    expect(voting.deadline).toBe(22_000 + VOTING_MS);
+    expect(voting.deadline).toBe(22_000 + 60_000);
   });
 
   it("rejects a dead voter and a dead target in a later voting round", () => {
@@ -461,6 +491,29 @@ describe("vote validation", () => {
     expect(b?.left).toBe(false);
     expect(b?.connectionId).toBe("conn-B-r");
   });
+
+  it("accepts a vote for a living but offline target", () => {
+    const { s, ps } = votingState(); // White D
+    const dropped = send(
+      s,
+      { type: "disconnect", seatId: "B", connectionId: ps[1].conn },
+      31_000,
+    );
+    expect(dropped.phase).toBe("voting");
+    expect(dropped.seats.find((seat) => seat.id === "B")?.connectionId).toBeNull();
+
+    const voted = trySend(
+      dropped,
+      { type: "vote", seatId: "A", connectionId: ps[0].conn, targetId: "B" },
+      32_000,
+    );
+    expect(voted.error).toBeUndefined();
+    expect(voted.state.ballots).toHaveLength(1);
+    expect(voted.state.ballots[0]).toMatchObject({
+      voterId: "A",
+      targetId: "B",
+    });
+  });
 });
 
 /* ------------------------------------------------------------------ */
@@ -483,22 +536,72 @@ describe("D6 early voting end", () => {
     expect(s.lastResult).not.toBeNull();
   });
 
-  it("does not end early when a player drops: the dropped player still owes", () => {
+  it("does not end early when the last nonvoter has dropped before the last vote", () => {
     const { state, ps } = makeWaiting(4);
     let s = startWithWhite(state, ps[0], "D");
     s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
 
-    s = vote(s, ps[0], "D", 31_000);
-    s = vote(s, ps[1], "D", 32_000);
-    s = vote(s, ps[2], "D", 33_000);
-    // D has not voted and now drops (not a deliberate leave).
-    s = send(s, { type: "disconnect", seatId: "D", connectionId: ps[3].conn }, 34_000);
+    s = vote(s, ps[0], "B", 31_000);
+    // B has not voted and drops (not a deliberate leave).
+    s = send(s, { type: "disconnect", seatId: "B", connectionId: ps[1].conn }, 32_000);
+    s = vote(s, ps[2], "B", 33_000);
+    s = vote(s, ps[3], "B", 34_000); // the last vote, while B is offline
     expect(s.phase).toBe("voting");
     expect(s.ballots).toHaveLength(3);
 
-    // The deadline resolves it instead.
+    // The offline nonvoter still owes a vote, so only the deadline resolves.
     s = tickPast(s);
-    expect(s.lastResult?.eliminatedId).toBe("D");
+    expect(s.lastResult?.eliminatedId).toBe("B");
+  });
+
+  it("does not resolve when every living player has deliberately left", () => {
+    const { state, ps } = makeWaiting(4);
+    let s = startWithWhite(state, ps[0], "D");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
+
+    s = vote(s, ps[0], "B", 31_000); // A -> B
+    s = send(s, { type: "leave", seatId: "A", connectionId: ps[0].conn }, 32_000);
+    expect(s.phase).toBe("voting");
+    s = send(s, { type: "leave", seatId: "B", connectionId: ps[1].conn }, 33_000);
+    expect(s.phase).toBe("voting");
+    s = send(s, { type: "leave", seatId: "C", connectionId: ps[2].conn }, 34_000);
+    expect(s.phase).toBe("voting");
+    // The last leave leaves zero owed voters.
+    s = send(s, { type: "leave", seatId: "D", connectionId: ps[3].conn }, 35_000);
+    expect(s.seats.every((seat) => seat.left)).toBe(true);
+    expect(s.phase).toBe("voting");
+    expect(s.lastResult).toBeNull();
+    expect(deadIds(s)).toEqual([]);
+    expect(s.ballots).toHaveLength(1);
+  });
+
+  it("requires the last nonvoter's ID, not just a matching ballot count", () => {
+    const { state, ps } = makeWaiting(4);
+    let s = startWithWhite(state, ps[0], "D");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
+
+    s = vote(s, ps[0], "B", 31_000); // A -> B
+    s = send(s, { type: "leave", seatId: "A", connectionId: ps[0].conn }, 32_000);
+    expect(s.phase).toBe("voting");
+    expect(s.ballots).toHaveLength(1);
+
+    s = vote(s, ps[1], "C", 33_000);
+    expect(s.phase).toBe("voting");
+    s = vote(s, ps[2], "B", 34_000);
+    // Three ballots now equals the three owed voters, but D has not voted.
+    expect(s.phase).toBe("voting");
+    expect(s.ballots).toHaveLength(3);
+
+    // D votes; A's retained ballot still counts and B is eliminated.
+    s = vote(s, ps[3], "A", 35_000);
+    expect(s.phase).not.toBe("voting");
+    expect(s.lastResult?.eliminatedId).toBe("B");
+    expect(s.lastResult?.ballots.map((b) => [b.voterId, b.targetId])).toEqual([
+      ["A", "B"],
+      ["B", "C"],
+      ["C", "B"],
+      ["D", "A"],
+    ]);
   });
 
   it("ends early after a deliberate leave removes the last owed vote", () => {
@@ -595,6 +698,7 @@ describe("resolution desk traces", () => {
     expect(s.winner).toBe("mr_white");
     expect(s.phase).toBeNull();
     expect(s.deadline).toBeNull();
+    expect(s.scoreRetryAt).toBe(33_000);
     expect(deadIds(s)).toEqual(["B"]);
 
     // A repeated/late tick changes nothing.
@@ -615,7 +719,7 @@ describe("resolution desk traces", () => {
     expect(s.lastResult?.eliminatedId).toBe("C");
     expect(s.phase).toBe("guess");
     const guessDeadline = s.deadline!;
-    expect(guessDeadline).toBe(33_000 + GUESS_MS);
+    expect(guessDeadline).toBe(33_000 + 30_000);
 
     // C drops and returns just before the 30 s guess deadline.
     s = send(s, { type: "disconnect", seatId: "C", connectionId: ps[2].conn }, 34_000);
@@ -665,21 +769,103 @@ describe("resolution desk traces", () => {
     s = vote(s, ps[2], "A", 33_000);
     const deadline = s.deadline!;
     const word = s.word!;
+    expect(deadline).toBe(33_000 + 30_000);
 
-    // A correct guess arriving after the deadline settles the timeout first.
+    // A correct guess at exactly +30 s settles the timeout first.
     const late = trySend(
       s,
       { type: "guess", seatId: "C", connectionId: ps[2].conn, text: word },
-      deadline + 1,
+      deadline,
     );
     expect(late.state.status).toBe("finished");
     expect(late.state.winner).toBe("civilians");
     expect(late.error).toBe("guess_not_allowed");
+    expect(late.state.guessUsed).toBe(false);
 
     // A repeated alarm at the same time resolves nothing twice.
-    const again = tick(late.state, deadline + 1, zero);
+    const again = tick(late.state, deadline, zero);
     expect(again.state.winner).toBe("civilians");
     expect(again.becameFinished).toBe(false);
+
+    // A timeout tick also signals the one finish transition.
+    const timeout = tick(s, deadline, zero);
+    expect(timeout.becameFinished).toBe(true);
+    expect(timeout.state.status).toBe("finished");
+    expect(timeout.state.winner).toBe("civilians");
+  });
+
+  it("signals becameFinished once for a wrong guess after capture", () => {
+    const { state, ps } = makeWaiting(3);
+    let s = startWithWhite(state, ps[0], "C");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
+    s = vote(s, ps[0], "C", 31_000);
+    s = vote(s, ps[1], "C", 32_000);
+    s = vote(s, ps[2], "A", 33_000);
+    expect(s.phase).toBe("guess");
+
+    const wrong = handleEvent(
+      s,
+      stamped(s, {
+        type: "guess",
+        seatId: "C",
+        connectionId: ps[2].conn,
+        text: "definitely wrong",
+      }),
+      { now: 34_000, rng: zero },
+    );
+    expect(wrong.error).toBeUndefined();
+    expect(wrong.becameFinished).toBe(true);
+    expect(wrong.state.status).toBe("finished");
+    expect(wrong.state.winner).toBe("civilians");
+
+    const repeat = tick(wrong.state, 999_999, zero);
+    expect(repeat.becameFinished).toBe(false);
+  });
+
+  it("rejects civilian and blank guesses without using White's single try", () => {
+    const { state, ps } = makeWaiting(3);
+    let s = startWithWhite(state, ps[0], "C");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
+    s = vote(s, ps[0], "C", 31_000);
+    s = vote(s, ps[1], "C", 32_000);
+    s = vote(s, ps[2], "A", 33_000);
+    expect(s.phase).toBe("guess");
+    const word = s.word!;
+
+    const civilian = trySend(
+      s,
+      { type: "guess", seatId: "A", connectionId: ps[0].conn, text: word },
+      34_000,
+    );
+    expect(civilian.error).toBe("guess_not_allowed");
+    expect(civilian.state.status).toBe("playing");
+    expect(civilian.state.phase).toBe("guess");
+    expect(civilian.state.guessUsed).toBe(false);
+    expect(civilian.state.winner).toBeNull();
+
+    const blank = trySend(
+      s,
+      { type: "guess", seatId: "C", connectionId: ps[2].conn, text: "   " },
+      34_100,
+    );
+    expect(blank.error).toBe("bad_request");
+    expect(blank.state.phase).toBe("guess");
+    expect(blank.state.guessUsed).toBe(false);
+
+    const good = handleEvent(
+      s,
+      stamped(s, {
+        type: "guess",
+        seatId: "C",
+        connectionId: ps[2].conn,
+        text: word,
+      }),
+      { now: 34_200, rng: zero },
+    );
+    expect(good.error).toBeUndefined();
+    expect(good.becameFinished).toBe(true);
+    expect(good.state.status).toBe("finished");
+    expect(good.state.winner).toBe("mr_white");
   });
 
   it("4 players: tie 2-2 picks A, host moves to C, then round 2 catches D", () => {
@@ -811,7 +997,7 @@ describe("resolution desk traces", () => {
     expect(s.lastResult?.eliminatedId).toBe("B");
     expect(s.lastResult?.round).toBe(1);
     const resolvedAt = s.lastResult!.at;
-    expect(s.deadline).toBe(resolvedAt + RESULT_MS);
+    expect(s.deadline).toBe(resolvedAt + 6_000);
 
     // Tick at exactly +6 s starts round 2 writing and clears the result.
     const next = tick(s, s.deadline!, zero);
@@ -847,6 +1033,40 @@ describe("resolution desk traces", () => {
     expect(s.lastResult?.eliminatedId).toBe("A"); // zero rng -> first
     expect(deadIds(s)).toEqual(["A"]);
   });
+
+  it("uses the injected draw for D5 instead of always picking the first", () => {
+    const { state, ps } = makeWaiting(4);
+    let s = startWithWhite(state, ps[0], "D");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
+    s = tickPast(s, seq(0.6)); // floor(0.6 * 4) = 2 -> C
+    expect(s.lastResult?.reason).toBe("no_votes");
+    expect(s.lastResult?.candidates).toEqual(["A", "B", "C", "D"]);
+    expect(s.lastResult?.eliminatedId).toBe("C");
+    expect(deadIds(s)).toEqual(["C"]);
+  });
+
+  it("pins the literal writing, voting and result phase lengths", () => {
+    const { state, ps } = makeWaiting(4);
+    let s = startWithWhite(state, ps[0], "D", 20_000);
+    expect(s.deadline).toBe(60_000); // 40 s writing
+
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 21_000);
+    expect(s.deadline).toBe(81_000); // 60 s voting
+
+    s = vote(s, ps[0], "B", 22_000);
+    s = vote(s, ps[1], "C", 22_100);
+    s = vote(s, ps[2], "B", 22_200);
+    s = vote(s, ps[3], "B", 22_300);
+    expect(s.phase).toBe("result");
+    expect(s.deadline).toBe(22_300 + 6_000); // 6 s result
+
+    const before = tick(s, 22_300 + 6_000 - 1, zero);
+    expect(before.state.phase).toBe("result");
+    const after = tick(s, 22_300 + 6_000, zero);
+    expect(after.state.phase).toBe("writing");
+    expect(after.state.round).toBe(2);
+    expect(after.state.deadline).toBe(22_300 + 6_000 + 40_000);
+  });
 });
 
 /* ------------------------------------------------------------------ */
@@ -862,7 +1082,7 @@ describe("empty room abandonment", () => {
     for (const p of built.ps) {
       s = send(s, { type: "disconnect", seatId: p.id, connectionId: p.conn }, 32_000);
     }
-    return { s, ps: built.ps, votingDeadline: 30_000 + VOTING_MS };
+    return { s, ps: built.ps, votingDeadline: 30_000 + 60_000 };
   }
 
   it("defers at the deadline, then a return at +59s settles it once", () => {
@@ -872,12 +1092,12 @@ describe("empty room abandonment", () => {
     expect(r.abandoned).toBe(false);
     let s = r.state;
     expect(s.phase).toBe("voting");
-    expect(s.abandonAt).toBe(votingDeadline + ABANDON_GRACE_MS);
+    expect(s.abandonAt).toBe(votingDeadline + 60_000);
     expect(deadIds(s)).toEqual([]);
 
     // A tick inside the grace window changes nothing.
     s = tick(s, votingDeadline + 30_000, zero).state;
-    expect(s.abandonAt).toBe(votingDeadline + ABANDON_GRACE_MS);
+    expect(s.abandonAt).toBe(votingDeadline + 60_000);
     expect(s.phase).toBe("voting");
 
     // Return at deadline + 59 s (one second before the grace end).
@@ -898,14 +1118,44 @@ describe("empty room abandonment", () => {
 
     // Grace was scheduled by an earlier tick.
     let s = tick(initial, votingDeadline + 1, zero).state;
-    const expired = tick(s, votingDeadline + ABANDON_GRACE_MS, zero);
+    const expired = tick(s, votingDeadline + 60_000, zero);
     expect(expired.abandoned).toBe(true);
     expect(expired.state.phase).toBe("voting");
     expect(deadIds(expired.state)).toEqual([]);
 
     // A first tick that is already past the grace end abandons immediately.
-    const late = tick(initial, votingDeadline + ABANDON_GRACE_MS + 10_000, zero);
+    const late = tick(initial, votingDeadline + 60_000 + 10_000, zero);
     expect(late.abandoned).toBe(true);
+  });
+
+  it("refuses a return at exactly the +60s grace end", () => {
+    const { s: initial, votingDeadline } = abandonedVotingRoom();
+    const graceEnd = votingDeadline + 60_000;
+
+    // With grace already scheduled by a prior tick.
+    const scheduled = tick(initial, votingDeadline + 1, zero).state;
+    expect(scheduled.abandonAt).toBe(graceEnd);
+    const atEnd = handleEvent(
+      scheduled,
+      { type: "reconnect", seatId: "A", connectionId: "conn-A-r" },
+      { now: graceEnd, rng: zero },
+    );
+    expect(atEnd.abandoned).toBe(true);
+    expect(atEnd.state.phase).toBe("voting");
+    expect(atEnd.state.seats.find((seat) => seat.id === "A")?.connectionId).toBeNull();
+    expect(deadIds(atEnd.state)).toEqual([]);
+    expect(atEnd.state.lastResult).toBeNull();
+
+    // On a late wake, without an earlier tick.
+    const lateWake = handleEvent(
+      initial,
+      { type: "reconnect", seatId: "A", connectionId: "conn-A-r" },
+      { now: graceEnd, rng: zero },
+    );
+    expect(lateWake.abandoned).toBe(true);
+    expect(lateWake.state.phase).toBe("voting");
+    expect(lateWake.state.seats.find((seat) => seat.id === "A")?.connectionId).toBeNull();
+    expect(deadIds(lateWake.state)).toEqual([]);
   });
 
   it("does not settle against stale bindings when disconnects arrive at deadline +1ms", () => {
@@ -938,7 +1188,7 @@ describe("empty room abandonment", () => {
     const ticked = tick(s, deadline + 1, zero);
     expect(ticked.abandoned).toBe(false);
     expect(ticked.state.phase).toBe("voting");
-    expect(ticked.state.abandonAt).toBe(deadline + ABANDON_GRACE_MS);
+    expect(ticked.state.abandonAt).toBe(deadline + 60_000);
     expect(ticked.state.lastResult).toBeNull();
     expect(deadIds(ticked.state)).toEqual([]);
   });
@@ -963,7 +1213,7 @@ describe("empty room abandonment", () => {
     const r = tick(s, deadline + 1, zero);
     expect(r.abandoned).toBe(false);
     expect(r.state.phase).toBe("voting");
-    expect(r.state.abandonAt).toBe(deadline + ABANDON_GRACE_MS);
+    expect(r.state.abandonAt).toBe(deadline + 60_000);
     expect(r.state.lastResult).toBeNull();
     expect(deadIds(r.state)).toEqual([]);
     expect(r.state.scoreRetryAt).toBeNull();
@@ -1041,7 +1291,7 @@ describe("finished room cleanup", () => {
       { type: "disconnect", seatId: ps[2].id, connectionId: ps[2].conn },
       { now: lastDrop, rng: zero },
     );
-    expect(last.state.cleanupAt).toBe(lastDrop + FINISHED_TTL_MS);
+    expect(last.state.cleanupAt).toBe(lastDrop + 10 * 60_000);
     expect(last.state.scoreRetryAt).toBeNull();
   });
 
@@ -1056,7 +1306,7 @@ describe("finished room cleanup", () => {
         lastDrop,
       );
     }
-    expect(s.cleanupAt).toBe(lastDrop + FINISHED_TTL_MS);
+    expect(s.cleanupAt).toBe(lastDrop + 10 * 60_000);
 
     // Returning keeps the room alive: cleanupAt is null while connected.
     const returnAt = finished.endedAt! + 10 * 60_000;
@@ -1073,7 +1323,7 @@ describe("finished room cleanup", () => {
       { type: "leave", seatId: "A", connectionId: "conn-A-return" },
       { now: leaveAt, rng: zero },
     );
-    expect(left.state.cleanupAt).toBe(leaveAt + FINISHED_TTL_MS);
+    expect(left.state.cleanupAt).toBe(leaveAt + 10 * 60_000);
     expect(left.state.cleanupAt!).toBeGreaterThan(leaveAt);
   });
 
@@ -1106,7 +1356,7 @@ describe("finished room cleanup", () => {
     expect(r.state.status).toBe("finished");
     expect(r.state.winner).toBe("mr_white");
     expect(r.state.seats.every((seat) => seat.connectionId === null)).toBe(true);
-    expect(r.state.cleanupAt).toBe(33_000 + FINISHED_TTL_MS);
+    expect(r.state.cleanupAt).toBe(33_000 + 10 * 60_000);
   });
 });
 
@@ -1447,7 +1697,7 @@ describe("action stamps and stale actions", () => {
     );
     expect(left.error).toBeUndefined();
     expect(left.state.phase).toBe("voting");
-    expect(left.state.deadline).toBe(writingDeadline + VOTING_MS);
+    expect(left.state.deadline).toBe(writingDeadline + 60_000);
     const b = left.state.seats.find((x) => x.id === "B");
     expect(b?.left).toBe(true);
     expect(b?.connectionId).toBeNull();
