@@ -6,8 +6,19 @@
       "type": "extensionHost",
       "request": "launch",
       "args": ["--extensionDevelopmentPath=${workspaceFolder}"],
+      "env": {
+        "MRWHITE_DEV_USER": "${input:mrWhiteDevUser}"
+      },
       "outFiles": ["${workspaceFolder}/dist/**/*.js"],
       "preLaunchTask": "Build All"
+    }
+  ],
+  "inputs": [
+    {
+      "id": "mrWhiteDevUser",
+      "type": "promptString",
+      "description": "Local fake user (letters, numbers, _ or -)",
+      "default": "ricardo"
     }
   ]
 }

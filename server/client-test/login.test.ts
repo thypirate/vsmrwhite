@@ -1,0 +1,196 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as vscode from "vscode";
+import { GamePanelProvider } from "../../src/GamePanelProvider";
+import {
+  GITHUB_LOGIN_SCOPES,
+  getClientServerConfig,
+} from "../../src/serverConfig";
+
+interface FakeView {
+  webview: {
+    options: unknown;
+    html: string;
+    cspSource: string;
+    asWebviewUri: ReturnType<typeof vi.fn>;
+    postMessage: ReturnType<typeof vi.fn>;
+    onDidReceiveMessage: ReturnType<typeof vi.fn>;
+  };
+}
+
+const productionConfig = {
+  httpOrigin: "https://mr-white.example",
+  wsOrigin: "wss://mr-white.example",
+  fakeUser: null,
+  setupRequired: false,
+};
+
+function fakeContext(extensionMode = vscode.ExtensionMode.Production) {
+  return {
+    extensionMode,
+    extensionUri: { path: "/extension" },
+    globalState: { setKeysForSync: vi.fn(), update: vi.fn() },
+    secrets: { get: vi.fn(), store: vi.fn() },
+  } as unknown as vscode.ExtensionContext;
+}
+
+function fakeView(): FakeView {
+  return {
+    webview: {
+      options: undefined,
+      html: "",
+      cspSource: "vscode-webview://source",
+      asWebviewUri: vi.fn(() => ({ toString: () => "vscode-resource" })),
+      postMessage: vi.fn(async () => true),
+      onDidReceiveMessage: vi.fn(),
+    },
+  };
+}
+
+async function settle() {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("client server configuration", () => {
+  it("uses loopback only for a valid Development fake user", () => {
+    expect(
+      getClientServerConfig(vscode.ExtensionMode.Development, "test_user"),
+    ).toEqual({
+      httpOrigin: "http://127.0.0.1:8788",
+      wsOrigin: "ws://127.0.0.1:8788",
+      fakeUser: "test_user",
+      setupRequired: false,
+    });
+
+    for (const name of [undefined, "", "has spaces", "x".repeat(33)]) {
+      expect(
+        getClientServerConfig(vscode.ExtensionMode.Development, name),
+      ).toMatchObject({ fakeUser: null, setupRequired: true });
+    }
+
+    expect(
+      getClientServerConfig(vscode.ExtensionMode.Production, "test_user"),
+    ).toMatchObject({
+      httpOrigin: "https://mr-white.invalid",
+      wsOrigin: "wss://mr-white.invalid",
+      fakeUser: null,
+      setupRequired: true,
+    });
+  });
+});
+
+describe("extension login", () => {
+  it("asks only for read:user on explicit and silent GitHub login", async () => {
+    const marker = "synthetic-token-marker";
+    const getSession = vi
+      .spyOn(vscode.authentication, "getSession")
+      .mockResolvedValue({ accessToken: marker } as vscode.AuthenticationSession);
+    const view = fakeView();
+    const context = fakeContext();
+    const provider = new GamePanelProvider(
+      context.extensionUri,
+      context,
+      productionConfig,
+    );
+
+    provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    await settle();
+    await provider.requestLogin();
+
+    expect(getSession).toHaveBeenNthCalledWith(
+      1,
+      "github",
+      [...GITHUB_LOGIN_SCOPES],
+      { createIfNone: false },
+    );
+    expect(getSession).toHaveBeenNthCalledWith(
+      2,
+      "github",
+      [...GITHUB_LOGIN_SCOPES],
+      { createIfNone: true },
+    );
+    expect(view.webview.postMessage).toHaveBeenCalledWith({
+      type: "github_token",
+      token: marker,
+    });
+    expect(view.webview.html).not.toContain(marker);
+    expect(context.globalState.update).not.toHaveBeenCalled();
+    expect(context.secrets.store).not.toHaveBeenCalled();
+  });
+
+  it("uses dev login without calling getSession", async () => {
+    const getSession = vi.spyOn(vscode.authentication, "getSession");
+    const view = fakeView();
+    const context = fakeContext(vscode.ExtensionMode.Development);
+    const provider = new GamePanelProvider(
+      context.extensionUri,
+      context,
+      getClientServerConfig(vscode.ExtensionMode.Development, "local_user"),
+    );
+
+    provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    await settle();
+    await provider.requestLogin();
+
+    expect(getSession).not.toHaveBeenCalled();
+    expect(view.webview.postMessage).toHaveBeenCalledWith({
+      type: "github_token",
+      token: "dev:local_user",
+    });
+    expect(view.webview.html).toContain("connect-src http://127.0.0.1:8788 ws://127.0.0.1:8788");
+  });
+
+  it("does not authenticate while the production host is still a placeholder", async () => {
+    const getSession = vi.spyOn(vscode.authentication, "getSession");
+    const view = fakeView();
+    const context = fakeContext();
+    const provider = new GamePanelProvider(context.extensionUri, context);
+
+    provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    await settle();
+    await provider.requestLogin();
+
+    expect(getSession).not.toHaveBeenCalled();
+    expect(view.webview.postMessage).toHaveBeenCalledWith({
+      type: "server_not_configured",
+    });
+    expect(view.webview.html).not.toContain("__SERVER_URL__");
+  });
+
+  it("pins the configured origins in HTML and permits no workspace override", () => {
+    const getSession = vi
+      .spyOn(vscode.authentication, "getSession")
+      .mockResolvedValue(undefined);
+    const view = fakeView();
+    const context = fakeContext();
+    const workspace = vi.fn(() => {
+      throw new Error("workspace configuration must not be read");
+    });
+    (vscode as unknown as { workspace: { getConfiguration: typeof workspace } })
+      .workspace = { getConfiguration: workspace };
+    const provider = new GamePanelProvider(
+      context.extensionUri,
+      context,
+      productionConfig,
+    );
+
+    provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+
+    expect(view.webview.html).toContain(
+      'window.__MRWHITE_CONFIG__ = {"httpOrigin":"https://mr-white.example","wsOrigin":"wss://mr-white.example"}',
+    );
+    expect(view.webview.html).toContain(
+      "connect-src https://mr-white.example wss://mr-white.example;",
+    );
+    expect(view.webview.html).toContain(
+      "img-src vscode-webview://source https://avatars.githubusercontent.com data:;",
+    );
+    expect(view.webview.html).not.toContain("connect-src wss://");
+    expect(workspace).not.toHaveBeenCalled();
+    expect(getSession).toHaveBeenCalledTimes(1);
+  });
+});

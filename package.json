@@ -36,16 +36,6 @@
         }
       ]
     },
-    "configuration": {
-      "title": "Mr. White",
-      "properties": {
-        "mrWhite.serverUrl": {
-          "type": "string",
-          "default": "wss://vsmrwhite-server.up.railway.app",
-          "description": "WebSocket server URL for the Mr. White game server"
-        }
-      }
-    },
     "commands": [
       {
         "command": "mr-white.login",

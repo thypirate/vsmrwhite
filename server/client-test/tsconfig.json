@@ -1,0 +1,14 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "types": ["node", "vitest/globals"],
+    "rootDir": "../.."
+  },
+  "include": [
+    "./**/*.ts",
+    "../../src/**/*.ts",
+    "../../webview-ui/src/**/*.ts",
+    "../../shared/**/*.ts"
+  ],
+  "exclude": ["../node_modules"]
+}
