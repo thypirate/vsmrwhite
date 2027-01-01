@@ -17,10 +17,17 @@ interface FakeView {
 }
 
 const productionConfig = {
-  httpOrigin: "https://mr-white.example",
-  wsOrigin: "wss://mr-white.example",
+  httpOrigin: "https://mr-white.thypirate.workers.dev",
+  wsOrigin: "wss://mr-white.thypirate.workers.dev",
   fakeUser: null,
   setupRequired: false,
+};
+
+const placeholderConfig = {
+  httpOrigin: "https://mr-white.invalid",
+  wsOrigin: "wss://mr-white.invalid",
+  fakeUser: null,
+  setupRequired: true,
 };
 
 function fakeContext(extensionMode = vscode.ExtensionMode.Production) {
@@ -75,16 +82,21 @@ describe("client server configuration", () => {
     for (const name of [undefined, "", "has spaces", "x".repeat(33)]) {
       expect(
         getClientServerConfig(vscode.ExtensionMode.Development, name),
-      ).toMatchObject({ fakeUser: null, setupRequired: true });
+      ).toEqual({
+        httpOrigin: "https://mr-white.thypirate.workers.dev",
+        wsOrigin: "wss://mr-white.thypirate.workers.dev",
+        fakeUser: null,
+        setupRequired: false,
+      });
     }
 
     expect(
       getClientServerConfig(vscode.ExtensionMode.Production, "test_user"),
-    ).toMatchObject({
-      httpOrigin: "https://mr-white.invalid",
-      wsOrigin: "wss://mr-white.invalid",
+    ).toEqual({
+      httpOrigin: "https://mr-white.thypirate.workers.dev",
+      wsOrigin: "wss://mr-white.thypirate.workers.dev",
       fakeUser: null,
-      setupRequired: true,
+      setupRequired: false,
     });
   });
 });
@@ -184,7 +196,11 @@ describe("extension login", () => {
     const getSession = vi.spyOn(vscode.authentication, "getSession");
     const view = fakeView();
     const context = fakeContext();
-    const provider = new GamePanelProvider(context.extensionUri, context);
+    const provider = new GamePanelProvider(
+      context.extensionUri,
+      context,
+      placeholderConfig,
+    );
 
     provider.resolveWebviewView(view as unknown as vscode.WebviewView);
     await ready(view);
@@ -219,10 +235,10 @@ describe("extension login", () => {
     await ready(view);
 
     expect(view.webview.html).toContain(
-      'window.__MRWHITE_CONFIG__ = {"httpOrigin":"https://mr-white.example","wsOrigin":"wss://mr-white.example"}',
+      'window.__MRWHITE_CONFIG__ = {"httpOrigin":"https://mr-white.thypirate.workers.dev","wsOrigin":"wss://mr-white.thypirate.workers.dev"}',
     );
     expect(view.webview.html).toContain(
-      "connect-src https://mr-white.example wss://mr-white.example;",
+      "connect-src https://mr-white.thypirate.workers.dev wss://mr-white.thypirate.workers.dev;",
     );
     expect(view.webview.html).toContain(
       "img-src vscode-webview://source https://avatars.githubusercontent.com data:;",

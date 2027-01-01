@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 
-export const PRODUCTION_SERVER_HOST = "mr-white.invalid";
+export const PRODUCTION_SERVER_HOST = "mr-white.thypirate.workers.dev";
 export const GITHUB_LOGIN_SCOPES = ["read:user"] as const;
 
 const DEV_USER_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
