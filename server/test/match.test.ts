@@ -14,8 +14,10 @@ import {
   type UserDTO,
 } from "../../shared/protocol";
 import type { GameState } from "../src/game/engine";
+import type { RecordMatchPayload } from "../src/scoreboard";
 import {
   type RoomRecord,
+  SCORE_RETRY_MS,
   type SocketAttachment,
   STATE_KEY,
 } from "../src/room";
@@ -280,6 +282,157 @@ async function scoreboardPlayerRows(ids: number[]): Promise<unknown[]> {
       )
       .toArray();
   });
+}
+
+async function scoreRows(matchId: string, ids: number[]): Promise<{
+  matches: unknown[];
+  players: unknown[];
+}> {
+  return await runInDurableObject(scoreboardStub(), (_instance, state) => {
+    const placeholders = ids.map(() => "?").join(", ");
+    return {
+      matches: state.storage.sql
+        .exec("SELECT id FROM matches WHERE id = ?", matchId)
+        .toArray(),
+      players: state.storage.sql
+        .exec(
+          `SELECT github_id, username, avatar_url, games_played,
+                  games_won_as_civilian, games_won_as_mr_white
+           FROM players WHERE github_id IN (${placeholders})
+           ORDER BY github_id`,
+          ...ids.map((id) => String(id)),
+        )
+        .toArray(),
+    };
+  });
+}
+
+type ScoreboardHandler = (
+  payload: RecordMatchPayload,
+) => Promise<unknown> | unknown;
+
+async function installScoreboard(
+  code: string,
+  makeHandler: (
+    ctx: DurableObjectState,
+    real: Env["SCOREBOARD"],
+  ) => ScoreboardHandler,
+): Promise<void> {
+  await runInDurableObject(roomStub(code), (instance) => {
+    const room = instance as unknown as {
+      ctx: DurableObjectState;
+      env: Env;
+    };
+    const real = room.env.SCOREBOARD;
+    const handler = makeHandler(room.ctx, real);
+    const fake = {
+      idFromName(name: string) {
+        return name;
+      },
+      get() {
+        return { recordMatch: handler };
+      },
+    } as unknown as Env["SCOREBOARD"];
+    room.env = { ...room.env, SCOREBOARD: fake };
+  });
+}
+
+function deferred<T = void>(): {
+  promise: Promise<T>;
+  resolve: (value: T | PromiseLike<T>) => void;
+} {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+async function playToFinished(
+  code: string,
+  ids: [number, number, number],
+  options: { clue?: string; guess?: string } = {},
+): Promise<{
+  clients: Record<number, Client>;
+  matchId: string;
+  whiteId: string;
+  word: string;
+  civilians: number[];
+}> {
+  const clients: Record<number, Client> = {};
+  for (const id of ids) clients[id] = await join(code, id);
+  const host = clients[ids[0]];
+  const waiting = await waitForSnapshot(
+    host,
+    (snapshot) => snapshot.phase === "waiting",
+  );
+  for (const id of ids) clear(clients[id]);
+  send(host, { type: "start_game", ...stampOf(waiting) });
+  for (const id of ids) {
+    await waitForSnapshot(
+      clients[id],
+      (snapshot) => snapshot.phase === "writing" && snapshot.round === 1,
+    );
+  }
+  const stored = await readRoom(code);
+  const game = stored.record!.game;
+  const matchId = game.matchId;
+  const whiteId = game.whiteId!;
+  const word = game.word!;
+  const white = clients[Number(whiteId)];
+  const civilians = ids.filter((id) => String(id) !== whiteId);
+  const writingStamp = { matchId, round: 1, phase: "writing" as const };
+
+  if (options.clue) {
+    send(clients[civilians[0]], {
+      type: "chat",
+      ...writingStamp,
+      message: options.clue,
+    });
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.clues.length === 1;
+    }, "clue saved");
+  }
+
+  for (const id of ids) clear(clients[id]);
+  send(host, { type: "start_vote", ...writingStamp });
+  await waitForSnapshot(
+    host,
+    (snapshot) => snapshot.phase === "voting" && snapshot.round === 1,
+  );
+  const votingStamp = { matchId, round: 1, phase: "voting" as const };
+  for (let i = 0; i < ids.length; i += 1) {
+    const voter = ids[i];
+    send(clients[voter], {
+      type: "vote",
+      ...votingStamp,
+      targetId:
+        String(voter) === whiteId ? String(civilians[0]) : whiteId,
+    });
+    if (i < ids.length - 1) await waitBallots(code, i + 1);
+  }
+  for (const id of ids) {
+    await waitForSnapshot(clients[id], (snapshot) => snapshot.phase === "guess");
+  }
+  for (const id of ids) clear(clients[id]);
+  send(white, {
+    type: "guess_word",
+    matchId,
+    round: 1,
+    phase: "guess",
+    word: options.guess ?? "WRONG-2F-GUESS",
+  });
+  for (const id of ids) {
+    await until(
+      () =>
+        clients[id].messages.some(
+          (message) => message.type === "game_end" && message.matchId === matchId,
+        ),
+      `game_end ${id}`,
+    );
+  }
+  return { clients, matchId, whiteId, word, civilians };
 }
 
 afterEach(async () => {
@@ -770,12 +923,25 @@ describe("Room match alarms and delivery", () => {
     stored = await readRoom(code);
     expect(stored.record?.game.status).toBe("finished");
     expect(stored.record?.game.winner).toBe("civilians");
-    expect(stored.record?.game.scoreRetryAt).not.toBeNull();
-    expect(stored.record?.game.scoreRetryAt).toBeGreaterThanOrEqual(
-      stored.record?.game.endedAt!,
-    );
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.scoreRetryAt === null;
+    }, "finish score saved");
+    stored = await readRoom(code);
     expect(stored.record?.game.cleanupAt).toBeNull();
-    expect(stored.alarm).toBe(stored.record?.game.scoreRetryAt);
+    expect(stored.alarm).toBeNull();
+    for (const id of [421, 422, 423]) {
+      const ends = byId[id].messages.filter(
+        (m): m is GameEndMessage => m.type === "game_end",
+      );
+      expect(ends).toHaveLength(1);
+    }
+    const scored = await scoreRows(matchId, [421, 422, 423]);
+    expect(scored.matches).toEqual([{ id: matchId }]);
+    expect(scored.players).toHaveLength(3);
+    for (const row of scored.players as Array<Record<string, unknown>>) {
+      expect(row.games_played).toBe(1);
+    }
 
     // Finished sync carries the same outcome privately and never resends
     // game_end; a rejoin also gets a finished snapshot instead of game_end.
@@ -1201,5 +1367,368 @@ describe("Room match alarms and delivery", () => {
     expect(stored.record?.game.phase).toBe("voting");
     expect(stored.record?.game.seats).toHaveLength(10);
     expect(stored.record?.game.seats.every((seat) => seat.alive)).toBe(true);
+  });
+});
+
+describe("Room score delivery", () => {
+  it("persists the retry reservation and alarm before Scoreboard and clears only that match after acknowledgement", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number] = [1101, 1102, 1103];
+    await createRoom(code, ids[0]);
+    const observations: Array<{
+      payload: RecordMatchPayload;
+      scoreRetryAt: number | null;
+      alarm: number | null;
+      endedAt: number | null;
+      seats: number;
+    }> = [];
+    let calls = 0;
+    await installScoreboard(code, (ctx) => async (payload) => {
+      calls += 1;
+      const record = ctx.storage.kv.get<RoomRecord>(STATE_KEY)!;
+      observations.push({
+        payload,
+        scoreRetryAt: record.game.scoreRetryAt,
+        alarm: await ctx.storage.getAlarm(),
+        endedAt: record.game.endedAt,
+        seats: record.game.seats.length,
+      });
+      return { ok: true, duplicate: false };
+    });
+
+    const finished = await playToFinished(code, ids, {
+      clue: "SECRET-CLUE-2F-ALPHA",
+      guess: "SECRET-GUESS-2F-BETA",
+    });
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.scoreRetryAt === null;
+    }, "score acknowledgement persisted");
+
+    expect(calls).toBe(1);
+    expect(observations).toHaveLength(1);
+    const observed = observations[0];
+    expect(observed.endedAt).not.toBeNull();
+    expect(observed.seats).toBe(3);
+    expect(observed.scoreRetryAt).not.toBeNull();
+    expect(observed.scoreRetryAt!).toBeGreaterThanOrEqual(
+      observed.endedAt! + SCORE_RETRY_MS,
+    );
+    expect(observed.scoreRetryAt!).toBeLessThanOrEqual(
+      observed.endedAt! + SCORE_RETRY_MS + 2000,
+    );
+    expect(observed.alarm).toBe(observed.scoreRetryAt);
+    const expectedPlayers = ids.map((id) => ({
+      id: String(id),
+      username: `user${id}`,
+      avatarUrl: `https://avatars.example/${id}.png`,
+      role: String(id) === finished.whiteId ? "mr_white" : "civilian",
+    }));
+    expect(observed.payload).toEqual({
+      matchId: finished.matchId,
+      winner: "civilians",
+      players: expectedPlayers,
+    });
+    const payloadJson = JSON.stringify(observed.payload);
+    expect(payloadJson).not.toContain("SECRET-CLUE-2F-ALPHA");
+    expect(payloadJson).not.toContain("SECRET-GUESS-2F-BETA");
+    expect(payloadJson).not.toContain('"word"');
+    expect(payloadJson).not.toContain('"clues"');
+
+    const stored = await readRoom(code);
+    expect(stored.record?.game.status).toBe("finished");
+    expect(stored.record?.game.scoreRetryAt).toBeNull();
+    expect(stored.record?.game.cleanupAt).toBeNull();
+    expect(stored.alarm).toBeNull();
+    for (const id of ids) {
+      expect(
+        finished.clients[id].messages.filter((m) => m.type === "game_end"),
+      ).toHaveLength(1);
+    }
+  });
+
+  it("keeps a lost reply pending, retries after eviction and increments each player once", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number] = [1201, 1202, 1203];
+    await createRoom(code, ids[0]);
+    let firstResult: unknown = null;
+    let calls = 0;
+    await installScoreboard(code, (_ctx, real) => async (payload) => {
+      calls += 1;
+      const realStub = real.get(real.idFromName("global"));
+      firstResult = await realStub.recordMatch(payload);
+      throw new Error("reply lost after successful write");
+    });
+
+    const finished = await playToFinished(code, ids, {
+      guess: "SECRET-LOST-REPLY-GUESS",
+    });
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return (
+        calls >= 1 &&
+        record !== undefined &&
+        record.game.scoreRetryAt !== null &&
+        record.game.scoreRetryAt > (record.game.endedAt ?? 0) + 30_000
+      );
+    }, "lost reply reservation");
+    expect(calls).toBe(1);
+    expect(firstResult).toEqual({ ok: true, duplicate: false });
+    const beforeEvict = await readRoom(code);
+    expect(beforeEvict.record?.game.status).toBe("finished");
+    expect(beforeEvict.alarm).toBe(beforeEvict.record?.game.scoreRetryAt);
+    const afterWrite = await scoreRows(finished.matchId, ids);
+    expect(afterWrite.matches).toEqual([{ id: finished.matchId }]);
+    expect(afterWrite.players).toHaveLength(3);
+    for (const row of afterWrite.players as Array<Record<string, unknown>>) {
+      expect(row.games_played).toBe(1);
+    }
+    for (const id of ids) {
+      expect(
+        finished.clients[id].messages.filter((m) => m.type === "game_end"),
+      ).toHaveLength(1);
+    }
+
+    await evictDurableObject(roomStub(code), { webSockets: "hibernate" });
+    const afterEvict = await readRoom(code);
+    expect(afterEvict.record?.game.status).toBe("finished");
+    expect(afterEvict.record?.game.scoreRetryAt).toBe(
+      beforeEvict.record?.game.scoreRetryAt,
+    );
+    expect(afterEvict.alarm).toBe(beforeEvict.record?.game.scoreRetryAt);
+
+    await patchGame(code, (game) => {
+      game.scoreRetryAt = Date.now() - 1;
+    });
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.scoreRetryAt === null;
+    }, "retry acknowledgement");
+    const afterRetry = await readRoom(code);
+    expect(afterRetry.record?.game.status).toBe("finished");
+    const rowsAfterRetry = await scoreRows(finished.matchId, ids);
+    expect(rowsAfterRetry.matches).toEqual([{ id: finished.matchId }]);
+    expect(rowsAfterRetry.players).toEqual(afterWrite.players);
+    for (const id of ids) {
+      expect(
+        finished.clients[id].messages.filter((m) => m.type === "game_end"),
+      ).toHaveLength(1);
+    }
+  });
+
+  it("keeps the 60 s retry on failure and never deletes an unsaved result", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number] = [1301, 1302, 1303];
+    await createRoom(code, ids[0]);
+    let calls = 0;
+    await installScoreboard(code, () => async () => {
+      calls += 1;
+      throw new Error("scoreboard unavailable");
+    });
+
+    const finished = await playToFinished(code, ids);
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return (
+        calls >= 1 &&
+        record !== undefined &&
+        record.game.scoreRetryAt !== null &&
+        record.game.scoreRetryAt > (record.game.endedAt ?? 0) + 30_000
+      );
+    }, "failed score reservation");
+    let stored = await readRoom(code);
+    const firstRetry = stored.record!.game.scoreRetryAt!;
+    expect(firstRetry).toBeGreaterThanOrEqual(
+      stored.record!.game.endedAt! + SCORE_RETRY_MS,
+    );
+    expect(firstRetry).toBeLessThanOrEqual(
+      stored.record!.game.endedAt! + SCORE_RETRY_MS + 2000,
+    );
+    expect(stored.alarm).toBe(firstRetry);
+    expect(calls).toBe(1);
+
+    // An early alarm does not retry or move the stored reservation.
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    expect(calls).toBe(1);
+    stored = await readRoom(code);
+    expect(stored.record?.game.scoreRetryAt).toBe(firstRetry);
+    expect(stored.alarm).toBe(firstRetry);
+
+    // Empty cleanup overdue still cannot delete while the score is pending.
+    for (const id of ids) finished.clients[id].ws.close(1000, "drop");
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return (
+        record?.game.seats.every((seat) => seat.connectionId === null) &&
+        record.game.cleanupAt !== null
+      );
+    }, "all dropped");
+    await patchGame(code, (game) => {
+      game.cleanupAt = Date.now() - 1000;
+    });
+    stored = await readRoom(code);
+    expect(stored.record?.game.cleanupAt).toBeLessThan(Date.now());
+    expect(stored.record?.game.scoreRetryAt).toBe(firstRetry);
+    expect(stored.alarm).toBe(firstRetry);
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    stored = await readRoom(code);
+    expect(stored.record?.game.status).toBe("finished");
+    expect(stored.record?.game.cleanupAt).toBeLessThan(Date.now());
+    expect(stored.record?.game.scoreRetryAt).toBe(firstRetry);
+    expect(stored.alarm).toBe(firstRetry);
+
+    // A due retry that also fails still keeps the room and reserves the
+    // next attempt.
+    await patchGame(code, (game) => {
+      game.scoreRetryAt = Date.now() - 1;
+    });
+    const retryStartedAt = Date.now();
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    await until(() => calls >= 2, "second score attempt");
+    stored = await readRoom(code);
+    expect(stored.record?.game.status).toBe("finished");
+    expect(stored.record?.game.cleanupAt).toBeLessThan(Date.now());
+    expect(stored.record?.game.scoreRetryAt).not.toBeNull();
+    expect(stored.record?.game.scoreRetryAt!).toBeGreaterThanOrEqual(
+      retryStartedAt + SCORE_RETRY_MS,
+    );
+    expect(stored.alarm).toBe(stored.record?.game.scoreRetryAt);
+    expect(await scoreRows(finished.matchId, ids)).toEqual({
+      matches: [],
+      players: [],
+    });
+    for (const id of ids) {
+      expect(
+        finished.clients[id].messages.filter((m) => m.type === "game_end"),
+      ).toHaveLength(1);
+    }
+  });
+
+  it("deletes a scored empty room at cleanup and leaves no alarm", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number] = [1401, 1402, 1403];
+    await createRoom(code, ids[0]);
+    const finished = await playToFinished(code, ids);
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.scoreRetryAt === null;
+    }, "finish score saved");
+    let stored = await readRoom(code);
+    expect(stored.record?.game.cleanupAt).toBeNull();
+
+    for (const id of ids) finished.clients[id].ws.close(1000, "done");
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return (
+        record?.game.seats.every((seat) => seat.connectionId === null) &&
+        record.game.cleanupAt !== null
+      );
+    }, "empty scored room");
+    stored = await readRoom(code);
+    const cleanupAt = stored.record!.game.cleanupAt!;
+    expect(cleanupAt).toBeGreaterThan(Date.now());
+    expect(stored.alarm).toBe(cleanupAt);
+
+    await patchGame(code, (game) => {
+      game.cleanupAt = Date.now() - 1;
+    });
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    stored = await readRoom(code);
+    expect(stored.record).toBeUndefined();
+    expect(stored.keys).toEqual([]);
+    expect(stored.alarm).toBeNull();
+    const rows = await scoreRows(finished.matchId, ids);
+    expect(rows.matches).toEqual([{ id: finished.matchId }]);
+    expect(rows.players).toHaveLength(3);
+    for (const row of rows.players as Array<Record<string, unknown>>) {
+      expect(row.games_played).toBe(1);
+    }
+    for (const id of ids) {
+      expect(
+        finished.clients[id].messages.filter((m) => m.type === "game_end"),
+      ).toHaveLength(1);
+    }
+  });
+
+  it("reloads state after the Scoreboard await before clearing the pending score", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number] = [1501, 1502, 1503];
+    await createRoom(code, ids[0]);
+    const entered = deferred();
+    const gate = deferred();
+    await installScoreboard(code, () => async () => {
+      entered.resolve();
+      await gate.promise;
+      return { ok: true, duplicate: false };
+    });
+
+    const finished = await playToFinished(code, ids);
+    await entered.promise;
+    for (const id of ids) finished.clients[id].ws.close(1000, "drop");
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return (
+        record?.game.seats.every((seat) => seat.connectionId === null) &&
+        record.game.cleanupAt !== null
+      );
+    }, "drops persisted during Scoreboard await");
+    const during = await readRoom(code);
+    const cleanupAt = during.record!.game.cleanupAt!;
+    expect(during.record?.game.scoreRetryAt).not.toBeNull();
+
+    gate.resolve();
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.scoreRetryAt === null;
+    }, "score cleared after reload");
+    const after = await readRoom(code);
+    expect(after.record?.game.status).toBe("finished");
+    expect(after.record?.game.scoreRetryAt).toBeNull();
+    expect(
+      after.record?.game.seats.every((seat) => seat.connectionId === null),
+    ).toBe(true);
+    expect(after.record?.game.cleanupAt).toBe(cleanupAt);
+    expect(after.alarm).toBe(cleanupAt);
+    for (const id of ids) {
+      expect(
+        finished.clients[id].messages.filter((m) => m.type === "game_end"),
+      ).toHaveLength(1);
+    }
+  });
+
+  it("ignores a stale Scoreboard acknowledgement after the pending reservation changes", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number] = [1601, 1602, 1603];
+    await createRoom(code, ids[0]);
+    const entered = deferred();
+    const gate = deferred();
+    await installScoreboard(code, () => async () => {
+      entered.resolve();
+      await gate.promise;
+      return { ok: true, duplicate: false };
+    });
+
+    await playToFinished(code, ids);
+    await entered.promise;
+    let moved = 0;
+    await patchGame(code, (game) => {
+      moved = (game.scoreRetryAt ?? 0) + 5000;
+      game.scoreRetryAt = moved;
+    });
+    gate.resolve();
+    // Let the stale response finish and confirm the newer reservation and
+    // its cleanup state were not overwritten.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const after = await readRoom(code);
+    expect(after.record?.game.status).toBe("finished");
+    expect(after.record?.game.scoreRetryAt).toBe(moved);
+    expect(after.record?.game.cleanupAt).toBeNull();
   });
 });

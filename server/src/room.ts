@@ -14,6 +14,7 @@ import {
 } from "./auth";
 import {
   createWaitingState,
+  FINISHED_TTL_MS,
   handleEvent,
   tick,
   type GameEvent,
@@ -29,6 +30,7 @@ import {
   buildTypingEvent,
   snapshotFor,
 } from "./game/views";
+import type { RecordMatchPayload } from "./scoreboard";
 
 export interface RoomRecord {
   game: GameState;
@@ -44,6 +46,7 @@ export const RATE_LIMIT_FRAMES = 20;
 export const RATE_WINDOW_MS = 5000;
 const RETRYABLE_CLOSE_CODE = 1013;
 const REPLACED_CLOSE_CODE = CLOSE_CODE.replaced;
+const SCOREBOARD_NAME = "global";
 
 export interface SocketAttachment {
   connectionId: string;
@@ -191,6 +194,26 @@ function viewSignature(game: GameState): string {
       seat.connectionId,
     ]),
   });
+}
+
+function buildScorePayload(game: GameState): RecordMatchPayload {
+  if (
+    game.status !== "finished" ||
+    game.winner === null ||
+    game.whiteId === null
+  ) {
+    throw new Error("finished match is missing its result");
+  }
+  return {
+    matchId: game.matchId,
+    winner: game.winner,
+    players: game.seats.map((seat) => ({
+      id: seat.id,
+      username: seat.username,
+      avatarUrl: seat.avatarUrl,
+      role: seat.id === game.whiteId ? ("mr_white" as const) : ("civilian" as const),
+    })),
+  };
 }
 
 export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = {}) {
@@ -1272,11 +1295,58 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         return;
       }
 
-      // Reserve the next score attempt before any future external call.
-      current.game.scoreRetryAt = now + SCORE_RETRY_MS;
+      const matchId = current.game.matchId;
+      const payload = buildScorePayload(current.game);
+      const reservedRetry = now + SCORE_RETRY_MS;
+      current.game.scoreRetryAt = reservedRetry;
+
+      // Save the next attempt reservation and alarm before external I/O,
+      // and deliver any state change from this alarm after the save.
       await this.persist(current, now);
       this.closeExpired(hk.expired);
       await this.deliverStateChanges(hk, current, now);
+
+      let ok = false;
+      try {
+        const stub = this.env.SCOREBOARD.get(
+          this.env.SCOREBOARD.idFromName(SCOREBOARD_NAME),
+        );
+        const result = await stub.recordMatch(payload);
+        ok = result !== null && typeof result === "object" && result.ok === true;
+      } catch {
+        ok = false;
+      }
+      if (!ok) return;
+
+      // Reload and validate the same pending finished match before changing
+      // anything; the room may have changed while Scoreboard was awaited.
+      const afterNow = clock();
+      const after = this.readRecord();
+      if (!after) return;
+      if (
+        after.game.matchId !== matchId ||
+        after.game.status !== "finished" ||
+        after.game.scoreRetryAt !== reservedRetry
+      ) {
+        return;
+      }
+
+      after.game.scoreRetryAt = null;
+      const anyConnected = after.game.seats.some(
+        (seat) => seat.connectionId !== null,
+      );
+      if (anyConnected) {
+        after.game.cleanupAt = null;
+      } else if (after.game.cleanupAt === null) {
+        const base = after.game.endedAt ?? afterNow;
+        after.game.cleanupAt = base + FINISHED_TTL_MS;
+      }
+
+      const hk2 = await this.housekeeping(after, afterNow);
+      if (!hk2.record) return;
+      await this.persist(hk2.record, afterNow);
+      this.closeExpired(hk2.expired);
+      await this.deliverStateChanges(hk2, hk2.record, afterNow);
     }
   };
 }
