@@ -348,7 +348,8 @@ function beginNextRound(state: GameState, now: number): void {
   state.round += 1;
   state.phase = "writing";
   state.deadline = now + WRITING_MS;
-  // Word, roles, clues and lastResult intentionally persist.
+  // Clear the previous round's result; word, roles and clues persist.
+  state.lastResult = null;
 }
 
 function finishMatch(state: GameState, winner: Winner, now: number): void {

@@ -14,6 +14,7 @@ import {
   type GameState,
   type Rng,
 } from "./engine";
+import { snapshotFor } from "./views";
 
 /* ------------------------------------------------------------------ */
 /* Test helpers                                                        */
@@ -795,6 +796,44 @@ describe("resolution desk traces", () => {
     s = tied.state;
     expect(s.lastResult?.eliminatedId).toBe("C");
     expect(s.hostId).toBe("D");
+  });
+
+  it("clears lastResult at the six-second transition into round 2", () => {
+    const { state, ps } = makeWaiting(4);
+    let s = startWithWhite(state, ps[0], "D");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
+    s = vote(s, ps[0], "B", 31_000);
+    s = vote(s, ps[1], "C", 32_000);
+    s = vote(s, ps[2], "B", 33_000);
+    s = vote(s, ps[3], "B", 34_000);
+    expect(s.phase).toBe("result");
+    expect(s.lastResult?.eliminatedId).toBe("B");
+    expect(s.lastResult?.round).toBe(1);
+    const resolvedAt = s.lastResult!.at;
+    expect(s.deadline).toBe(resolvedAt + RESULT_MS);
+
+    // Tick at exactly +6 s starts round 2 writing and clears the result.
+    const next = tick(s, s.deadline!, zero);
+    expect(next.abandoned).toBe(false);
+    expect(next.state.phase).toBe("writing");
+    expect(next.state.round).toBe(2);
+    expect(next.state.lastResult).toBeNull();
+    s = next.state;
+
+    s = send(
+      s,
+      { type: "startVote", seatId: "A", connectionId: ps[0].conn },
+      s.deadline! - 1_000,
+    );
+    expect(s.phase).toBe("voting");
+    expect(s.lastResult).toBeNull();
+    const snapshot = snapshotFor(
+      s,
+      { seatId: "A", connectionId: ps[0].conn },
+      s.deadline!,
+    )!;
+    expect(snapshot.round).toBe(2);
+    expect(snapshot.lastResult).toBeNull();
   });
 
   it("resolves no-vote timeouts with D5 over every living seat", () => {
