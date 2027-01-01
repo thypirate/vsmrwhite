@@ -262,20 +262,21 @@ describe("HTTP transport", () => {
     expect(h.events.tokenCleared).toHaveBeenCalledWith("http_unauthorized");
   });
 
-  it("rejoins with a new token even when session refresh fails", async () => {
+  it("keeps the confirmed session when a replacement login fails", async () => {
     const h = harness();
     await h.connection.login("old-token");
     h.connection.connectRoom("ABCDEF");
+    const oldSocket = h.sockets[0];
     h.fetch.mockResolvedValueOnce(jsonResponse({ error: "internal" }, 503));
 
     await expect(h.connection.login("new-token")).resolves.toBeNull();
 
-    expect(h.sockets).toHaveLength(2);
-    expect(h.sockets[0].close).toHaveBeenCalledOnce();
-    h.sockets[1].open();
-    expect(JSON.parse(h.sockets[1].sent[0])).toEqual({
+    expect(h.sockets).toHaveLength(1);
+    expect(oldSocket.close).not.toHaveBeenCalled();
+    oldSocket.open();
+    expect(JSON.parse(oldSocket.sent[0])).toEqual({
       type: "auth",
-      token: "new-token",
+      token: "old-token",
     });
     expect(h.events.tokenCleared).not.toHaveBeenCalled();
   });
@@ -368,6 +369,87 @@ describe("HTTP transport", () => {
     await expect(login).resolves.toEqual(session);
     expect(oldSocket.close).toHaveBeenCalledOnce();
     expect(h.sockets).toHaveLength(2);
+  });
+
+  it("leaves the room before confirming a different user", async () => {
+    const h = harness();
+    await h.connection.login("old-token");
+    h.connection.connectRoom("ABCDEF");
+    const oldSocket = h.sockets[0];
+    oldSocket.message({
+      type: "snapshot",
+      serverTime: 1_000,
+      matchId: "match-1",
+      code: "ABCDEF",
+      language: "pt",
+      status: "waiting",
+      phase: "waiting",
+      round: 0,
+      deadline: null,
+      hostId: "1",
+      maxPlayers: 10,
+      roster: [],
+      clues: [],
+      lastResult: null,
+      myVote: null,
+      myRole: null,
+      word: null,
+      whiteId: null,
+      winner: null,
+    });
+    h.fetch.mockResolvedValueOnce(
+      jsonResponse({
+        ...session,
+        user: {
+          ...session.user,
+          id: "2",
+          githubId: "2",
+          username: "next",
+        },
+      }),
+    );
+
+    await expect(h.connection.login("new-token")).resolves.toMatchObject({
+      user: { id: "2" },
+    });
+
+    expect(oldSocket.sent.map((frame) => JSON.parse(frame))).toContainEqual({
+      type: "leave_room",
+    });
+    expect(oldSocket.close).toHaveBeenCalledOnce();
+    expect(h.sockets).toHaveLength(1);
+    expect(h.events.exits).toHaveBeenCalledWith("leave");
+    expect(h.connection.isLoggedIn()).toBe(true);
+  });
+
+  it("allows a pending login to survive the old socket being unauthorized", async () => {
+    const h = harness();
+    await h.connection.login("old-token");
+    h.connection.connectRoom("ABCDEF");
+    const oldSocket = h.sockets[0];
+    const response = deferred<Response>();
+    h.fetch.mockImplementationOnce(() => response.promise);
+
+    const login = h.connection.login("new-token");
+    oldSocket.message({ type: "error", code: "unauthorized" });
+    response.resolve(
+      jsonResponse({
+        ...session,
+        user: {
+          ...session.user,
+          id: "2",
+          githubId: "2",
+          username: "next",
+        },
+      }),
+    );
+
+    await expect(login).resolves.toMatchObject({ user: { id: "2" } });
+    expect(h.events.tokenCleared).toHaveBeenCalledWith("login_unauthorized");
+    await h.connection.createRoom("pt");
+    expect(h.fetch.mock.calls.at(-1)?.[1].headers).toMatchObject({
+      Authorization: "Bearer new-token",
+    });
   });
 });
 

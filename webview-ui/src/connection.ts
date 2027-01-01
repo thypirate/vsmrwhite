@@ -106,6 +106,7 @@ function isServerMessage(value: unknown): value is ServerMessage {
 
 export class MrWhiteConnection {
   private token: string | null = null;
+  private userId: string | null = null;
   private desiredRoom: string | null = null;
   private socket: SocketLike | null = null;
   private connectionGeneration = 0;
@@ -131,11 +132,11 @@ export class MrWhiteConnection {
 
   async login(token: string): Promise<SessionResponse | null> {
     if (this.disposed) return null;
-    const roomToRejoin = this.desiredRoom;
-    const tokenChanged = this.token !== token;
-    this.token = token;
     const generation = ++this.requestGeneration;
-    if (!roomToRejoin) {
+    const confirmedToken = this.token;
+    const confirmedUserId = this.userId;
+    const roomToReplace = this.desiredRoom;
+    if (!confirmedToken) {
       this.callbacks.onStatus?.("connecting");
     }
     const result = await this.requestJson<SessionResponse>(
@@ -145,22 +146,67 @@ export class MrWhiteConnection {
         body: "",
       },
       generation,
+      token,
     );
     if (!this.isCurrentRequest(generation)) return null;
+    if (!result) {
+      if (!confirmedToken) {
+        this.callbacks.onStatus?.("disconnected");
+      }
+      return null;
+    }
+
+    const sameUser = confirmedUserId === result.user.id;
+    if (confirmedUserId !== null && !sameUser) {
+      this.leaveCurrentRoom();
+      this.token = token;
+      this.userId = result.user.id;
+      this.callbacks.onStatus?.("disconnected");
+      return result;
+    }
+
+    const tokenChanged = confirmedToken !== token;
+    this.token = token;
+    this.userId = result.user.id;
     if (
-      roomToRejoin &&
       tokenChanged &&
-      this.desiredRoom === roomToRejoin &&
-      this.token
+      roomToReplace &&
+      this.desiredRoom === roomToReplace
     ) {
       this.cancelSocket();
       this.retryIndex = 0;
+      this.hasRoomSnapshot = false;
       this.callbacks.onRoomRetrying?.(false);
       this.openSocket();
-    } else if (!result && !roomToRejoin) {
+    } else if (!roomToReplace) {
       this.callbacks.onStatus?.("disconnected");
     }
     return result;
+  }
+
+  async refreshSession(): Promise<SessionResponse | null> {
+    if (!this.token) {
+      return null;
+    }
+    return await this.login(this.token);
+  }
+
+  isLoggedIn(): boolean {
+    return this.token !== null && this.userId !== null;
+  }
+
+  private leaveCurrentRoom(): void {
+    if (!this.desiredRoom && !this.socket) return;
+    const socket = this.socket;
+    if (socket?.readyState === SOCKET_OPEN && this.hasRoomSnapshot) {
+      socket.send(JSON.stringify({ type: "leave_room" }));
+    }
+    this.desiredRoom = null;
+    this.retryIndex = 0;
+    this.hasRoomSnapshot = false;
+    this.callbacks.onRoomRetrying?.(false);
+    this.cancelSocket();
+    this.callbacks.onRoomExit?.("leave");
   }
 
   async createRoom(language: Language): Promise<string | null> {
@@ -235,6 +281,7 @@ export class MrWhiteConnection {
     this.desiredRoom = null;
     this.retryIndex = 0;
     this.token = null;
+    this.userId = null;
     this.callbacks.onRoomRetrying?.(false);
     this.cancelSocket();
     this.requestGeneration += 1;
@@ -246,6 +293,7 @@ export class MrWhiteConnection {
     this.disposed = true;
     this.desiredRoom = null;
     this.token = null;
+    this.userId = null;
     this.retryIndex = 0;
     this.cancelSocket();
     this.requestGeneration += 1;
@@ -255,8 +303,9 @@ export class MrWhiteConnection {
     path: string,
     init: RequestInit,
     generation: number,
+    token = this.token,
   ): Promise<T | null> {
-    if (!this.token) return null;
+    if (!token) return null;
     const controller = new AbortController();
     const timer = this.environment.setTimer(
       () => controller.abort(),
@@ -272,7 +321,7 @@ export class MrWhiteConnection {
           credentials: "omit",
           signal: controller.signal,
           headers: {
-            Authorization: `Bearer ${this.token}`,
+            Authorization: `Bearer ${token}`,
             ...init.headers,
           },
         },
@@ -431,6 +480,7 @@ export class MrWhiteConnection {
   private clearToken(reason: "http_unauthorized" | "login_unauthorized") {
     if (!this.token) return;
     this.token = null;
+    this.userId = null;
     this.desiredRoom = null;
     this.cancelSocket();
     this.callbacks.onTokenCleared?.(reason);

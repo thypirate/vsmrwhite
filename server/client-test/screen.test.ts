@@ -43,6 +43,7 @@ describe("screen wiring", () => {
 
     expect(app.slice(loginStart, loginEnd)).not.toContain("clearRoom");
     expect(app.slice(tokenStart, tokenEnd)).not.toContain("clearRoom");
+    expect(app).not.toContain("tokenRef");
   });
 
   it("uses connection and lobby rules in App and Lobby", async () => {

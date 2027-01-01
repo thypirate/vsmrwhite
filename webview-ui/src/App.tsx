@@ -76,8 +76,8 @@ export default function App() {
     useState<LeaderboardEntry[] | null>([]);
 
   const connectionRef = useRef<MrWhiteConnection | null>(null);
-  const tokenRef = useRef<string | null>(null);
   const snapshotRef = useRef<Snapshot | null>(null);
+  const loginGenerationRef = useRef(0);
 
   const clearRoom = useCallback(() => {
     snapshotRef.current = null;
@@ -87,7 +87,6 @@ export default function App() {
   }, []);
 
   const clearSession = useCallback(() => {
-    tokenRef.current = null;
     setUser(null);
     setLeaderboard([]);
     clearRoom();
@@ -150,7 +149,11 @@ export default function App() {
               setError(exitCopy(reason));
             }
             if (reason !== "logout") {
-              setView(tokenRef.current ? "lobby" : "login");
+              setView(
+                connectionRef.current?.isLoggedIn()
+                  ? "lobby"
+                  : "login",
+              );
             }
           }
         },
@@ -165,10 +168,14 @@ export default function App() {
         message.type === "github_token" &&
         typeof message.token === "string"
       ) {
-        tokenRef.current = message.token;
         setError(null);
+        const generation = ++loginGenerationRef.current;
         const session = await connection.login(message.token);
-        if (!session || tokenRef.current !== message.token) return;
+        if (generation !== loginGenerationRef.current) return;
+        if (!session) {
+          if (!connection.isLoggedIn()) setView("login");
+          return;
+        }
         setUser(session.user);
         setLeaderboard(session.leaderboard);
         applySuccessfulLogin(
@@ -178,6 +185,8 @@ export default function App() {
         return;
       }
       if (message.type === "logged_out") {
+        loginGenerationRef.current += 1;
+        connection.logout();
         clearSession();
         return;
       }
@@ -205,12 +214,11 @@ export default function App() {
   }, [applyServerMessage, clearRoom, clearSession]);
 
   const refreshSession = useCallback(async () => {
-    const token = tokenRef.current;
-    if (!token || !connectionRef.current) return;
+    if (!connectionRef.current) return;
     setBusy(true);
-    const session = await connectionRef.current.login(token);
+    const session = await connectionRef.current.refreshSession();
     setBusy(false);
-    if (!session || tokenRef.current !== token) return;
+    if (!session) return;
     setUser(session.user);
     setLeaderboard(session.leaderboard);
     setError(
