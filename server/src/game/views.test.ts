@@ -8,6 +8,7 @@ import {
   type VoteResultView,
 } from "../../../shared/protocol";
 import {
+  createWaitingState,
   handleEvent,
   type GameState,
   type Seat,
@@ -895,6 +896,99 @@ describe("event serializers", () => {
       for (const spy of spies) spy.mockRestore();
     }
   });
+
+  it("never writes the actual draw or an accepted guess to logs", () => {
+    const markers = {
+      guess: "LOG-ACCEPTED-GUESS-MARKER-6K4P",
+    };
+    const runtimeConsole = (
+      globalThis as unknown as {
+        console: Record<
+          "log" | "info" | "warn" | "error" | "debug",
+          (...args: unknown[]) => void
+        >;
+      }
+    ).console;
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map(
+      (method) => vi.spyOn(runtimeConsole, method).mockImplementation(() => {}),
+    );
+    try {
+      // Start a real match so the engine draws White and the word.
+      let state = createWaitingState({
+        code: CODE,
+        matchId: MATCH,
+        language: "en",
+        now: NOW,
+      });
+      for (const seat of makeSeats().slice(0, 3)) {
+        const added = handleEvent(
+          state,
+          {
+            type: "addSeat",
+            connectionId: seat.connectionId!,
+            seat: {
+              id: seat.id,
+              username: seat.username,
+              avatarUrl: seat.avatarUrl,
+            },
+          },
+          { now: NOW, rng: () => 0 },
+        );
+        expect(added.error).toBeUndefined();
+        state = added.state;
+      }
+      const started = handleEvent(
+        state,
+        {
+          type: "start",
+          seatId: HOST_ID,
+          connectionId: "conn-host",
+          matchId: MATCH,
+          round: 0,
+          phase: "waiting",
+        },
+        { now: NOW + 1_000, rng: () => 0 },
+      );
+      expect(started.error).toBeUndefined();
+      expect(started.state.whiteId).not.toBeNull();
+      expect(started.state.word).not.toBeNull();
+      const drawnWord = started.state.word!;
+
+      // Accept a real guess from the caught White.
+      const guessState: GameState = JSON.parse(
+        JSON.stringify(FIXTURES.find((f) => f.name === "guess (White caught)")!.state),
+      );
+      guessState.word = markers.guess;
+      const accepted = handleEvent(
+        guessState,
+        {
+          type: "guess",
+          seatId: WHITE,
+          connectionId: "conn-white",
+          text: markers.guess,
+          matchId: guessState.matchId,
+          round: guessState.round,
+          phase: "guess",
+        },
+        { now: NOW, rng: () => 0 },
+      );
+      expect(accepted.error).toBeUndefined();
+      expect(accepted.state.status).toBe("finished");
+      expect(accepted.state.winner).toBe("mr_white");
+      expect(accepted.state.guessUsed).toBe(true);
+
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+        for (const call of spy.mock.calls) {
+          const text = JSON.stringify(call);
+          expect(text).not.toContain(drawnWord);
+          expect(text).not.toContain(markers.guess);
+        }
+      }
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
 });
 
 /* ------------------------------------------------------------------ */
@@ -983,6 +1077,162 @@ describe("final reveal", () => {
       expect(snapshot.lastResult?.eliminatedId).toBe(BOB_ID);
       expect(snapshot.lastResult?.captured).toBe(false);
       expect(snapshot.lastResult?.ballots).toHaveLength(3);
+    }
+  });
+
+  it("plays the real three-seat escape and shows its vote in game_end and every finished snapshot", () => {
+    let state = createWaitingState({
+      code: CODE,
+      matchId: MATCH,
+      language: "en",
+      now: NOW,
+    });
+    for (const id of ["A", "B", "C"]) {
+      const added = handleEvent(
+        state,
+        {
+          type: "addSeat",
+          connectionId: `conn-${id}`,
+          seat: {
+            id,
+            username: `Player ${id}`,
+            avatarUrl: `https://avatars.example/${id}.png`,
+          },
+        },
+        { now: NOW, rng: () => 0 },
+      );
+      expect(added.error).toBeUndefined();
+      state = added.state;
+    }
+
+    // First draw picks White; the second picks the word. Index 2 is C.
+    const draws = [0.9, 0];
+    let drawIndex = 0;
+    const started = handleEvent(
+      state,
+      {
+        type: "start",
+        seatId: "A",
+        connectionId: "conn-A",
+        matchId: MATCH,
+        round: 0,
+        phase: "waiting",
+      },
+      { now: NOW + 1_000, rng: () => draws[drawIndex++] },
+    );
+    expect(started.error).toBeUndefined();
+    expect(started.state.whiteId).toBe("C");
+    state = started.state;
+
+    const voting = handleEvent(
+      state,
+      {
+        type: "startVote",
+        seatId: "A",
+        connectionId: "conn-A",
+        matchId: MATCH,
+        round: 1,
+        phase: "writing",
+      },
+      { now: NOW + 2_000, rng: () => 0 },
+    );
+    expect(voting.error).toBeUndefined();
+    state = voting.state;
+
+    const voteA = handleEvent(
+      state,
+      {
+        type: "vote",
+        seatId: "A",
+        connectionId: "conn-A",
+        targetId: "B",
+        matchId: MATCH,
+        round: 1,
+        phase: "voting",
+      },
+      { now: NOW + 3_000, rng: () => 0 },
+    );
+    expect(voteA.error).toBeUndefined();
+    state = voteA.state;
+
+    const voteC = handleEvent(
+      state,
+      {
+        type: "vote",
+        seatId: "C",
+        connectionId: "conn-C",
+        targetId: "B",
+        matchId: MATCH,
+        round: 1,
+        phase: "voting",
+      },
+      { now: NOW + 4_000, rng: () => 0 },
+    );
+    expect(voteC.error).toBeUndefined();
+    state = voteC.state;
+
+    const voteB = handleEvent(
+      state,
+      {
+        type: "vote",
+        seatId: "B",
+        connectionId: "conn-B",
+        targetId: "C",
+        matchId: MATCH,
+        round: 1,
+        phase: "voting",
+      },
+      { now: NOW + 5_000, rng: () => 0 },
+    );
+    expect(voteB.error).toBeUndefined();
+    expect(voteB.becameFinished).toBe(true);
+    state = voteB.state;
+
+    expect(state.status).toBe("finished");
+    expect(state.winner).toBe("mr_white");
+    expect(state.whiteId).toBe("C");
+    expect(state.phase).toBeNull();
+    expect(state.lastResult?.eliminatedId).toBe("B");
+    expect(state.lastResult?.captured).toBe(false);
+
+    const expectedResult: VoteResultView = {
+      round: 1,
+      eliminatedId: "B",
+      captured: false,
+      ballots: [
+        { voterId: "A", targetId: "B" },
+        { voterId: "C", targetId: "B" },
+        { voterId: "B", targetId: "C" },
+      ],
+    };
+
+    expect(buildGameEnd(state)).toEqual({
+      type: "game_end",
+      matchId: MATCH,
+      winner: "mr_white",
+      word: state.word,
+      whiteId: "C",
+      round: 1,
+      at: NOW + 5_000,
+      lastResult: expectedResult,
+    });
+
+    for (const id of ["A", "B", "C"]) {
+      const snapshot = snapshotFor(
+        state,
+        { seatId: id, connectionId: `conn-${id}` },
+        NOW + 6_000,
+      );
+      expect(snapshot).not.toBeNull();
+      expect(snapshot!.phase).toBe("finished");
+      expect(snapshot!.status).toBe("finished");
+      expect(snapshot!.winner).toBe("mr_white");
+      expect(snapshot!.word).toBe(state.word);
+      expect(snapshot!.whiteId).toBe("C");
+      expect(snapshot!.lastResult).toEqual(expectedResult);
+      expect(snapshot!.lastResult?.eliminatedId).toBe("B");
+      expect(snapshot!.lastResult?.captured).toBe(false);
+      expect(snapshot!.lastResult?.ballots).toHaveLength(3);
     }
   });
 });

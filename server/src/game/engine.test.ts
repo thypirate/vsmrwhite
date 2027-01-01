@@ -554,6 +554,24 @@ describe("D6 early voting end", () => {
     expect(s.lastResult?.eliminatedId).toBe("B");
   });
 
+  it("does not end early when a player drops after the other votes", () => {
+    const { state, ps } = makeWaiting(4);
+    let s = startWithWhite(state, ps[0], "D");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
+
+    s = vote(s, ps[0], "D", 31_000);
+    s = vote(s, ps[1], "D", 32_000);
+    s = vote(s, ps[2], "D", 33_000);
+    // D has not voted and now drops (not a deliberate leave).
+    s = send(s, { type: "disconnect", seatId: "D", connectionId: ps[3].conn }, 34_000);
+    expect(s.phase).toBe("voting");
+    expect(s.ballots).toHaveLength(3);
+
+    // The deadline resolves it instead.
+    s = tickPast(s);
+    expect(s.lastResult?.eliminatedId).toBe("D");
+  });
+
   it("does not resolve when every living player has deliberately left", () => {
     const { state, ps } = makeWaiting(4);
     let s = startWithWhite(state, ps[0], "D");
@@ -792,6 +810,33 @@ describe("resolution desk traces", () => {
     expect(timeout.becameFinished).toBe(true);
     expect(timeout.state.status).toBe("finished");
     expect(timeout.state.winner).toBe("civilians");
+  });
+
+  it("3 players: a correct guess strictly after the deadline loses to the timeout", () => {
+    const { state, ps } = makeWaiting(3);
+    let s = startWithWhite(state, ps[0], "C");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
+    s = vote(s, ps[0], "C", 31_000);
+    s = vote(s, ps[1], "C", 32_000);
+    s = vote(s, ps[2], "A", 33_000);
+    const deadline = s.deadline!;
+    const word = s.word!;
+
+    // A correct guess after expiry settles the timeout first.
+    const late = trySend(
+      s,
+      { type: "guess", seatId: "C", connectionId: ps[2].conn, text: word },
+      deadline + 1,
+    );
+    expect(late.state.status).toBe("finished");
+    expect(late.state.winner).toBe("civilians");
+    expect(late.error).toBe("guess_not_allowed");
+    expect(late.state.guessUsed).toBe(false);
+
+    // A repeated alarm at the same time resolves nothing twice.
+    const again = tick(late.state, deadline + 1, zero);
+    expect(again.state.winner).toBe("civilians");
+    expect(again.becameFinished).toBe(false);
   });
 
   it("signals becameFinished once for a wrong guess after capture", () => {
@@ -1703,6 +1748,294 @@ describe("action stamps and stale actions", () => {
     expect(b?.connectionId).toBeNull();
     s = left.state;
     expect(s.phase).toBe("voting");
+  });
+
+  it("rejects start with any stamp field missing or with no stamp", () => {
+    const waiting = makeWaiting(4);
+    const events = [
+      // Missing matchId.
+      {
+        type: "start",
+        seatId: "A",
+        connectionId: waiting.ps[0].conn,
+        round: 0,
+        phase: "waiting",
+      },
+      // Missing round.
+      {
+        type: "start",
+        seatId: "A",
+        connectionId: waiting.ps[0].conn,
+        matchId: "match-1",
+        phase: "waiting",
+      },
+      // Missing phase.
+      {
+        type: "start",
+        seatId: "A",
+        connectionId: waiting.ps[0].conn,
+        matchId: "match-1",
+        round: 0,
+      },
+      // No stamp at all.
+      {
+        type: "start",
+        seatId: "A",
+        connectionId: waiting.ps[0].conn,
+      },
+    ] as unknown as GameEvent[];
+
+    for (const event of events) {
+      const r = handleEvent(waiting.state, event, { now: 20_000, rng: zero });
+      expect(r.error).toBe("wrong_phase");
+      expect(r.state.status).toBe("waiting");
+      expect(r.state.phase).toBeNull();
+      expect(r.state.round).toBe(0);
+    }
+  });
+
+  it("rejects clue, typing and startVote with any stamp field missing or no stamp", () => {
+    const built = makeWaiting(4);
+    const writing = startWithWhite(built.state, built.ps[0], "D");
+    const writingDeadline = writing.deadline!;
+
+    const clueEvents = [
+      {
+        type: "clue",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        clueId: "no-match",
+        text: "hello",
+        round: 1,
+        phase: "writing",
+      },
+      {
+        type: "clue",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        clueId: "no-round",
+        text: "hello",
+        matchId: "match-1",
+        phase: "writing",
+      },
+      {
+        type: "clue",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        clueId: "no-phase",
+        text: "hello",
+        matchId: "match-1",
+        round: 1,
+      },
+      {
+        type: "clue",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        clueId: "no-stamp",
+        text: "hello",
+      },
+    ] as unknown as GameEvent[];
+
+    for (const event of clueEvents) {
+      const r = handleEvent(writing, event, { now: 21_000, rng: zero });
+      expect(r.error).toBe("wrong_phase");
+      expect(r.state.clues).toEqual([]);
+    }
+
+    const typingEvents = [
+      {
+        type: "typing",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        active: true,
+        round: 1,
+        phase: "writing",
+      },
+      {
+        type: "typing",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        active: true,
+        matchId: "match-1",
+        phase: "writing",
+      },
+      {
+        type: "typing",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        active: true,
+        matchId: "match-1",
+        round: 1,
+      },
+      {
+        type: "typing",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        active: true,
+      },
+    ] as unknown as GameEvent[];
+
+    for (const event of typingEvents) {
+      const r = handleEvent(writing, event, { now: 21_000, rng: zero });
+      expect(r.error).toBe("wrong_phase");
+    }
+
+    const startVoteEvents = [
+      {
+        type: "startVote",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        round: 1,
+        phase: "writing",
+      },
+      {
+        type: "startVote",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        matchId: "match-1",
+        phase: "writing",
+      },
+      {
+        type: "startVote",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        matchId: "match-1",
+        round: 1,
+      },
+      {
+        type: "startVote",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+      },
+    ] as unknown as GameEvent[];
+
+    for (const event of startVoteEvents) {
+      const r = handleEvent(writing, event, { now: 22_000, rng: zero });
+      expect(r.error).toBe("wrong_phase");
+      expect(r.state.phase).toBe("writing");
+      expect(r.state.deadline).toBe(writingDeadline);
+    }
+  });
+
+  it("rejects vote with any stamp field missing or no stamp", () => {
+    const built = makeWaiting(4);
+    const writing = startWithWhite(built.state, built.ps[0], "D");
+    const voting = send(
+      writing,
+      { type: "startVote", seatId: "A", connectionId: built.ps[0].conn },
+      30_000,
+    );
+
+    const events = [
+      {
+        type: "vote",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        targetId: "B",
+        round: 1,
+        phase: "voting",
+      },
+      {
+        type: "vote",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        targetId: "B",
+        matchId: "match-1",
+        phase: "voting",
+      },
+      {
+        type: "vote",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        targetId: "B",
+        matchId: "match-1",
+        round: 1,
+      },
+      {
+        type: "vote",
+        seatId: "A",
+        connectionId: built.ps[0].conn,
+        targetId: "B",
+      },
+    ] as unknown as GameEvent[];
+
+    for (const event of events) {
+      const r = handleEvent(voting, event, { now: 31_000, rng: zero });
+      expect(r.error).toBe("wrong_phase");
+      expect(r.state.ballots).toEqual([]);
+      expect(r.state.phase).toBe("voting");
+    }
+  });
+
+  it("refuses a guess with any stamp field missing or no stamp without using the try", () => {
+    const built = makeWaiting(3);
+    let s = startWithWhite(built.state, built.ps[0], "C");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: built.ps[0].conn }, 30_000);
+    s = vote(s, built.ps[0], "C", 31_000);
+    s = vote(s, built.ps[1], "C", 32_000);
+    s = vote(s, built.ps[2], "A", 33_000);
+    expect(s.phase).toBe("guess");
+    const word = s.word!;
+
+    const events = [
+      {
+        type: "guess",
+        seatId: "C",
+        connectionId: built.ps[2].conn,
+        text: word,
+        round: 1,
+        phase: "guess",
+      },
+      {
+        type: "guess",
+        seatId: "C",
+        connectionId: built.ps[2].conn,
+        text: word,
+        matchId: "match-1",
+        phase: "guess",
+      },
+      {
+        type: "guess",
+        seatId: "C",
+        connectionId: built.ps[2].conn,
+        text: word,
+        matchId: "match-1",
+        round: 1,
+      },
+      {
+        type: "guess",
+        seatId: "C",
+        connectionId: built.ps[2].conn,
+        text: word,
+      },
+    ] as unknown as GameEvent[];
+
+    for (const event of events) {
+      const r = handleEvent(s, event, { now: 34_000, rng: zero });
+      expect(r.error).toBe("guess_not_allowed");
+      expect(r.state.status).toBe("playing");
+      expect(r.state.phase).toBe("guess");
+      expect(r.state.guessUsed).toBe(false);
+      expect(r.state.winner).toBeNull();
+    }
+
+    // The single try is still available with a full stamp.
+    const accepted = handleEvent(
+      s,
+      {
+        type: "guess",
+        seatId: "C",
+        connectionId: built.ps[2].conn,
+        text: word,
+        matchId: "match-1",
+        round: 1,
+        phase: "guess",
+      },
+      { now: 35_000, rng: zero },
+    );
+    expect(accepted.error).toBeUndefined();
+    expect(accepted.state.status).toBe("finished");
+    expect(accepted.state.winner).toBe("mr_white");
   });
 });
 
