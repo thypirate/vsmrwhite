@@ -244,14 +244,25 @@ export class MrWhiteConnection {
   }
 
   send(message: ClientMessage): boolean {
-    if (this.socket?.readyState !== SOCKET_OPEN) return false;
+    if (
+      !this.hasRoomSnapshot ||
+      this.socket?.readyState !== SOCKET_OPEN
+    ) {
+      return false;
+    }
     this.socket.send(JSON.stringify(message));
     return true;
   }
 
   sync(): boolean {
     const socket = this.socket;
-    if (!socket || socket.readyState !== SOCKET_OPEN) return false;
+    if (
+      !this.hasRoomSnapshot ||
+      !socket ||
+      socket.readyState !== SOCKET_OPEN
+    ) {
+      return false;
+    }
     const generation = this.connectionGeneration;
     this.clearSyncTimer();
     socket.send(JSON.stringify({ type: "sync" }));
@@ -263,7 +274,10 @@ export class MrWhiteConnection {
   }
 
   leaveRoom(): void {
-    if (this.socket?.readyState === SOCKET_OPEN) {
+    if (
+      this.hasRoomSnapshot &&
+      this.socket?.readyState === SOCKET_OPEN
+    ) {
       this.socket.send(JSON.stringify({ type: "leave_room" }));
     }
     this.desiredRoom = null;
@@ -275,7 +289,10 @@ export class MrWhiteConnection {
   }
 
   logout(): void {
-    if (this.socket?.readyState === SOCKET_OPEN) {
+    if (
+      this.hasRoomSnapshot &&
+      this.socket?.readyState === SOCKET_OPEN
+    ) {
       this.socket.send(JSON.stringify({ type: "leave_room" }));
     }
     this.desiredRoom = null;
@@ -351,6 +368,7 @@ export class MrWhiteConnection {
   private openSocket(): void {
     if (this.disposed || !this.token || !this.desiredRoom) return;
     this.stopTimers();
+    this.hasRoomSnapshot = false;
     const generation = ++this.connectionGeneration;
     const url = new URL(
       `/v1/rooms/${this.desiredRoom}/ws?v=1`,
@@ -471,6 +489,7 @@ export class MrWhiteConnection {
   private stopAfterError(reason: StopReason): void {
     this.desiredRoom = null;
     this.retryIndex = 0;
+    this.hasRoomSnapshot = false;
     this.callbacks.onRoomRetrying?.(false);
     this.invalidateSocket();
     this.callbacks.onStatus?.("disconnected");
@@ -482,6 +501,7 @@ export class MrWhiteConnection {
     this.token = null;
     this.userId = null;
     this.desiredRoom = null;
+    this.hasRoomSnapshot = false;
     this.cancelSocket();
     this.callbacks.onTokenCleared?.(reason);
   }

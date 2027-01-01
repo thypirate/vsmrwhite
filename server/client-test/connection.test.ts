@@ -454,6 +454,23 @@ describe("HTTP transport", () => {
 });
 
 describe("WebSocket generations", () => {
+  it("sends only auth until the current socket receives a snapshot", async () => {
+    const h = harness();
+    await h.connection.login("token");
+    h.connection.connectRoom("ABCDEF");
+    const socket = h.sockets[0];
+    socket.open();
+
+    expect(h.connection.send({ type: "sync" })).toBe(false);
+    expect(h.connection.sync()).toBe(false);
+    h.connection.leaveRoom();
+
+    expect(socket.sent.map((frame) => JSON.parse(frame))).toEqual([
+      { type: "auth", token: "token" },
+    ]);
+    expect(socket.close).toHaveBeenCalledOnce();
+  });
+
   it("keeps the token out of the fixed socket URL and host", async () => {
     const h = harness();
     const token = "synthetic-socket-token-marker";
@@ -527,8 +544,7 @@ describe("WebSocket generations", () => {
     h.connection.connectRoom("ABCDEF");
     const socket = h.sockets[0];
     socket.open();
-    expect(h.connection.sync()).toBe(true);
-    socket.message({
+    const snapshot: ServerMessage = {
       type: "snapshot",
       serverTime: 1_000,
       matchId: "match-1",
@@ -548,7 +564,10 @@ describe("WebSocket generations", () => {
       word: "island",
       whiteId: null,
       winner: null,
-    });
+    };
+    socket.message(snapshot);
+    expect(h.connection.sync()).toBe(true);
+    socket.message({ ...snapshot, serverTime: 1_001 });
 
     expect(h.timers).toHaveLength(0);
   });
@@ -608,7 +627,7 @@ describe("WebSocket generations", () => {
     expect(old.sent).toHaveLength(1);
     expect(current.sent).toHaveLength(0);
     expect(current.close).not.toHaveBeenCalled();
-    expect(h.connection.send({ type: "sync" })).toBe(true);
+    expect(h.connection.send({ type: "sync" })).toBe(false);
     expect([...h.timers.values()]).toEqual([
       expect.objectContaining({ delay: 10_000 }),
     ]);
@@ -730,6 +749,27 @@ describe("WebSocket generations", () => {
     await h.connection.login("token");
     h.connection.connectRoom("ABCDEF");
     const socket = h.sockets[0];
+    socket.message({
+      type: "snapshot",
+      serverTime: 1_000,
+      matchId: "match-1",
+      code: "ABCDEF",
+      language: "pt",
+      status: "waiting",
+      phase: "waiting",
+      round: 0,
+      deadline: null,
+      hostId: "1",
+      maxPlayers: 10,
+      roster: [],
+      clues: [],
+      lastResult: null,
+      myVote: null,
+      myRole: null,
+      word: null,
+      whiteId: null,
+      winner: null,
+    });
 
     h.connection.logout();
 
