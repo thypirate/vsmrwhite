@@ -6,7 +6,7 @@ async function source(path: string): Promise<string> {
 }
 
 describe("screen wiring", () => {
-  it("keeps an active room after login and clears only an empty lobby", async () => {
+  it("keeps an active room screen and sends no room to the lobby", async () => {
     vi.stubGlobal("acquireVsCodeApi", () => ({ postMessage: vi.fn() }));
     const { applySuccessfulLogin } = await import(
       "../../webview-ui/src/App"
@@ -15,23 +15,34 @@ describe("screen wiring", () => {
       typeof applySuccessfulLogin
     >[0];
     const setView = vi.fn();
-    const clearRoom = vi.fn();
 
-    applySuccessfulLogin(snapshot, setView, clearRoom);
+    applySuccessfulLogin(snapshot, setView);
 
     const updateView = setView.mock.calls[0][0] as (
       current: "game",
     ) => string;
     expect(updateView("game")).toBe("game");
-    expect(clearRoom).not.toHaveBeenCalled();
 
-    applySuccessfulLogin(null, setView, clearRoom);
+    applySuccessfulLogin(null, setView);
 
     const updateEmptyView = setView.mock.calls[1][0] as (
       current: "loading",
     ) => string;
     expect(updateEmptyView("loading")).toBe("lobby");
-    expect(clearRoom).toHaveBeenCalledOnce();
+  });
+
+  it("does not clear the room while handling a successful login", async () => {
+    const app = await source("../../webview-ui/src/App.tsx");
+    const loginStart = app.indexOf("export function applySuccessfulLogin(");
+    const loginEnd = app.indexOf("\n}\n", loginStart);
+    const tokenStart = app.indexOf('message.type === "github_token"');
+    const tokenEnd = app.indexOf(
+      'if (message.type === "logged_out")',
+      tokenStart,
+    );
+
+    expect(app.slice(loginStart, loginEnd)).not.toContain("clearRoom");
+    expect(app.slice(tokenStart, tokenEnd)).not.toContain("clearRoom");
   });
 
   it("uses connection and lobby rules in App and Lobby", async () => {

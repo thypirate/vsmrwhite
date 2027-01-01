@@ -57,11 +57,9 @@ type AppViewUpdate =
 export function applySuccessfulLogin(
   snapshot: Snapshot | null,
   setView: (update: AppViewUpdate) => void,
-  clearRoom: () => void,
 ): void {
   const hasRoom = snapshot !== null;
   setView((current) => viewAfterLogin(current, hasRoom));
-  if (!hasRoom) clearRoom();
 }
 
 export default function App() {
@@ -176,7 +174,6 @@ export default function App() {
         applySuccessfulLogin(
           snapshotRef.current,
           setView,
-          clearRoom,
         );
         return;
       }
