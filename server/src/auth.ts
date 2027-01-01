@@ -21,6 +21,20 @@ const MAX_TOKEN_LENGTH = 4096;
 const USERNAME_MAX = 64;
 const AVATAR_MAX = 512;
 
+/**
+ * True only for a plausible real bearer token. Development tokens and tokens
+ * with whitespace or control characters are rejected before any verifier call.
+ */
+export function isTokenCandidate(token: unknown): token is string {
+  return (
+    typeof token === "string" &&
+    token.length > 0 &&
+    token.length <= MAX_TOKEN_LENGTH &&
+    !token.startsWith("dev:") &&
+    !/[\s\u0000-\u001f\u007f]/.test(token)
+  );
+}
+
 /** Extract a non-empty Bearer token from the Authorization header. */
 export function bearerToken(request: Request): string | null {
   const header = request.headers.get("Authorization");
@@ -28,9 +42,7 @@ export function bearerToken(request: Request): string | null {
   const match = /^Bearer[ ]+([^\s]+)$/i.exec(header.trim());
   if (!match) return null;
   const token = match[1];
-  if (token.length === 0 || token.length > MAX_TOKEN_LENGTH) return null;
-  if (/[\u0000-\u001f\u007f]/.test(token)) return null;
-  return token;
+  return isTokenCandidate(token) ? token : null;
 }
 
 export interface GithubVerifierOptions {
@@ -51,11 +63,7 @@ export function createGithubVerifier(
 
   return {
     async verify(token: string, _env: Env): Promise<UserDTO> {
-      if (
-        !token ||
-        token.length > MAX_TOKEN_LENGTH ||
-        token.startsWith("dev:")
-      ) {
+      if (!isTokenCandidate(token)) {
         throw new AuthError("unauthorized");
       }
 

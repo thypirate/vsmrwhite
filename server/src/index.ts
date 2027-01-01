@@ -11,10 +11,11 @@ import {
   bearerToken,
   type TokenVerifier,
 } from "./auth";
-import { Room } from "./room";
+import { createRoomClass } from "./room";
 import { Scoreboard } from "./scoreboard";
 
-export { Room, Scoreboard };
+export class Room extends createRoomClass(githubVerifier) {}
+export { Scoreboard };
 
 export interface WorkerOptions {
   generateCode?: () => string;
