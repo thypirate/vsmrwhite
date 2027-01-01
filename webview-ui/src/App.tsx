@@ -15,6 +15,7 @@ import {
   connectionCopy,
   errorCopy,
   exitCopy,
+  lobbyActionsBlocked,
   normalizeRoomCode,
   snapshotToRoom,
   viewAfterLogin,
@@ -70,6 +71,7 @@ export default function App() {
     useState<ConnectionStatus>("disconnected");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [joining, setJoining] = useState(false);
   const [roomRetrying, setRoomRetrying] = useState(false);
   const [language, setLanguage] = useState<Language>("pt");
   const [leaderboard, setLeaderboard] =
@@ -83,6 +85,7 @@ export default function App() {
     snapshotRef.current = null;
     setMatch(createMatchState());
     setBusy(false);
+    setJoining(false);
     setRoomRetrying(false);
   }, []);
 
@@ -103,6 +106,7 @@ export default function App() {
           message.status === "waiting" ? "lobby" : "game",
         );
         setBusy(false);
+        setJoining(false);
         setError(null);
         return;
       }
@@ -124,7 +128,6 @@ export default function App() {
         onStatus: setStatus,
         onRoomRetrying: (retrying) => {
           setRoomRetrying(retrying);
-          if (retrying) setBusy(true);
         },
         onError: (code) => {
           setBusy(false);
@@ -132,6 +135,7 @@ export default function App() {
         },
         onRoomExit: (reason) => {
           setBusy(false);
+          setJoining(false);
           if (
             reason === "leave" ||
             reason === "logout" ||
@@ -262,27 +266,33 @@ export default function App() {
   }, []);
 
   const createRoom = useCallback(async () => {
-    if (!connectionRef.current) return;
+    if (
+      !connectionRef.current ||
+      lobbyActionsBlocked(busy, joining)
+    ) {
+      return;
+    }
     setBusy(true);
     setError(null);
     const code = await connectionRef.current.createRoom(language);
-    if (code) {
-      connectionRef.current.connectRoom(code);
-    } else {
-      setBusy(false);
+    if (code && connectionRef.current.connectRoom(code)) {
+      setJoining(true);
     }
-  }, [language]);
+    setBusy(false);
+  }, [busy, joining, language]);
 
   const joinRoom = useCallback((value: string) => {
+    if (lobbyActionsBlocked(busy, joining)) return;
     const code = normalizeRoomCode(value);
     if (!code || !connectionRef.current) {
       setError("Enter a complete six-character room code.");
       return;
     }
-    setBusy(true);
     setError(null);
-    connectionRef.current.connectRoom(code);
-  }, []);
+    if (connectionRef.current.connectRoom(code)) {
+      setJoining(true);
+    }
+  }, [busy, joining]);
 
   if (view === "loading") {
     return (
@@ -310,6 +320,7 @@ export default function App() {
         room={room}
         leaderboard={leaderboard}
         busy={busy}
+        joining={joining}
         roomRetrying={roomRetrying}
         connectionNotice={room ? connectionCopy(status) : null}
         error={error}
@@ -334,6 +345,7 @@ export default function App() {
         onLanguageChange={setLanguage}
         onCancelJoin={() => {
           connectionRef.current?.leaveRoom();
+          setJoining(false);
           setRoomRetrying(false);
           setBusy(false);
           setError(null);

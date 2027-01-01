@@ -5,6 +5,7 @@ import {
   errorCopy,
   exitCopy,
   joinRetryCopy,
+  lobbyActionsBlocked,
   normalizeRoomCode,
   safeAvatarSource,
   snapshotToRoom,
@@ -43,6 +44,12 @@ const snapshot: Snapshot = {
 };
 
 describe("lobby protocol rules", () => {
+  it("blocks room actions while busy or joining", () => {
+    expect(lobbyActionsBlocked(false, false)).toBe(false);
+    expect(lobbyActionsBlocked(true, false)).toBe(true);
+    expect(lobbyActionsBlocked(false, true)).toBe(true);
+  });
+
   it("shows fixed reconnect and exit reasons", () => {
     expect(connectionCopy("disconnected")).toBe(
       "Connection lost. Reconnecting…",

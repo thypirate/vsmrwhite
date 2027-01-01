@@ -21,6 +21,13 @@ export function normalizeRoomCode(value: string): string | null {
   return ROOM_CODE_PATTERN.test(code) ? code : null;
 }
 
+export function lobbyActionsBlocked(
+  busy: boolean,
+  joining: boolean,
+): boolean {
+  return busy || joining;
+}
+
 export function snapshotToRoom(snapshot: Snapshot): Room {
   return {
     code: snapshot.code,

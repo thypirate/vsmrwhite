@@ -1,6 +1,10 @@
 import React, { useState } from "react";
 import { User, Room, LeaderboardEntry } from "../types";
-import { joinRetryCopy, normalizeRoomCode } from "../lobby";
+import {
+  joinRetryCopy,
+  lobbyActionsBlocked,
+  normalizeRoomCode,
+} from "../lobby";
 import Avatar from "./Avatar";
 
 interface LobbyProps {
@@ -9,6 +13,7 @@ interface LobbyProps {
   leaderboard: LeaderboardEntry[] | null;
   error: string | null;
   busy: boolean;
+  joining: boolean;
   roomRetrying: boolean;
   connectionNotice: string | null;
   language: "pt" | "en";
@@ -28,6 +33,7 @@ export default function Lobby({
   leaderboard,
   error,
   busy,
+  joining,
   roomRetrying,
   connectionNotice,
   language,
@@ -44,6 +50,7 @@ export default function Lobby({
   const isHost = room?.hostId === user.id;
   const canStart = !!room && room.players.length >= 3 && isHost;
   const validJoinCode = normalizeRoomCode(joinCode);
+  const actionsBlocked = lobbyActionsBlocked(busy, joining);
 
   return (
     <div className="lobby-container">
@@ -65,7 +72,7 @@ export default function Lobby({
         <button
           className="btn-ghost"
           onClick={onRefreshLeaderboard}
-          disabled={busy}
+          disabled={actionsBlocked}
         >
           Refresh
         </button>
@@ -76,9 +83,11 @@ export default function Lobby({
 
       {error && <div className="error-banner">{error}</div>}
 
-      {roomRetrying && (
+      {joining && (
         <div className="connection-banner">
-          <span>{joinRetryCopy()}</span>
+          <span>
+            {roomRetrying ? joinRetryCopy() : "Joining room…"}
+          </span>
           <button className="btn-ghost" onClick={onCancelJoin}>
             Cancel
           </button>
@@ -101,7 +110,7 @@ export default function Lobby({
             <button
               className="btn-primary full-width"
               onClick={onCreateRoom}
-              disabled={busy}
+              disabled={actionsBlocked}
             >
               Create Room
             </button>
@@ -119,6 +128,7 @@ export default function Lobby({
                 }
                 onKeyDown={(e) =>
                   e.key === "Enter" &&
+                  !actionsBlocked &&
                   validJoinCode &&
                   onJoinRoom(validJoinCode)
                 }
@@ -127,7 +137,7 @@ export default function Lobby({
               <button
                 className="btn-secondary"
                 onClick={() => validJoinCode && onJoinRoom(validJoinCode)}
-                disabled={!validJoinCode || busy}
+                disabled={!validJoinCode || actionsBlocked}
               >
                 Join
               </button>
@@ -140,7 +150,7 @@ export default function Lobby({
               <button
                 className="btn-secondary"
                 onClick={onRefreshLeaderboard}
-                disabled={busy}
+                disabled={actionsBlocked}
               >
                 Retry
               </button>
