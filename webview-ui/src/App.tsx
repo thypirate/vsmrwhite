@@ -50,6 +50,20 @@ type ConnectionStatus =
   | "connected"
   | "error";
 
+type AppViewUpdate =
+  | AppView
+  | ((current: AppView) => AppView);
+
+export function applySuccessfulLogin(
+  snapshot: Snapshot | null,
+  setView: (update: AppViewUpdate) => void,
+  clearRoom: () => void,
+): void {
+  const hasRoom = snapshot !== null;
+  setView((current) => viewAfterLogin(current, hasRoom));
+  if (!hasRoom) clearRoom();
+}
+
 export default function App() {
   const [view, setView] = useState<AppView>("loading");
   const [user, setUser] = useState<User | null>(null);
@@ -159,9 +173,11 @@ export default function App() {
         if (!session || tokenRef.current !== message.token) return;
         setUser(session.user);
         setLeaderboard(session.leaderboard);
-        const hasRoom = snapshotRef.current !== null;
-        setView((current) => viewAfterLogin(current, hasRoom));
-        if (!hasRoom) clearRoom();
+        applySuccessfulLogin(
+          snapshotRef.current,
+          setView,
+          clearRoom,
+        );
         return;
       }
       if (message.type === "logged_out") {

@@ -1,11 +1,39 @@
 import { readFile } from "node:fs/promises";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 async function source(path: string): Promise<string> {
   return await readFile(new URL(path, import.meta.url), "utf8");
 }
 
 describe("screen wiring", () => {
+  it("keeps an active room after login and clears only an empty lobby", async () => {
+    vi.stubGlobal("acquireVsCodeApi", () => ({ postMessage: vi.fn() }));
+    const { applySuccessfulLogin } = await import(
+      "../../webview-ui/src/App"
+    );
+    const snapshot = {} as Parameters<
+      typeof applySuccessfulLogin
+    >[0];
+    const setView = vi.fn();
+    const clearRoom = vi.fn();
+
+    applySuccessfulLogin(snapshot, setView, clearRoom);
+
+    const updateView = setView.mock.calls[0][0] as (
+      current: "game",
+    ) => string;
+    expect(updateView("game")).toBe("game");
+    expect(clearRoom).not.toHaveBeenCalled();
+
+    applySuccessfulLogin(null, setView, clearRoom);
+
+    const updateEmptyView = setView.mock.calls[1][0] as (
+      current: "loading",
+    ) => string;
+    expect(updateEmptyView("loading")).toBe("lobby");
+    expect(clearRoom).toHaveBeenCalledOnce();
+  });
+
   it("uses connection and lobby rules in App and Lobby", async () => {
     const [app, lobby] = await Promise.all([
       source("../../webview-ui/src/App.tsx"),
@@ -15,7 +43,7 @@ describe("screen wiring", () => {
     expect(app).toContain("onRoomRetrying:");
     expect(app).toContain("exitCopy(reason)");
     expect(app).toContain("connectionCopy(status)");
-    expect(app).toContain("viewAfterLogin(current, hasRoom)");
+    expect(app).toContain("applySuccessfulLogin(");
     expect(app).toContain("onSendMessage={(message)");
     expect(app).toContain("onGuessWord={(word)");
     expect(app).toContain("?? false");

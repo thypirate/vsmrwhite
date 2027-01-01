@@ -315,6 +315,44 @@ describe("HTTP transport", () => {
     expect(h.events.statuses).toHaveBeenLastCalledWith("connected");
   });
 
+  it("does not report disconnected when a same-token room refresh fails", async () => {
+    const h = harness();
+    await h.connection.login("token");
+    h.connection.connectRoom("ABCDEF");
+    const socket = h.sockets[0];
+    socket.open();
+    socket.message({
+      type: "snapshot",
+      serverTime: 1_000,
+      matchId: "match-1",
+      code: "ABC234",
+      language: "pt",
+      status: "waiting",
+      phase: "waiting",
+      round: 0,
+      deadline: null,
+      hostId: "user-1",
+      maxPlayers: 10,
+      roster: [],
+      clues: [],
+      lastResult: null,
+      myVote: null,
+      myRole: null,
+      word: null,
+      whiteId: null,
+      winner: null,
+    });
+    h.fetch.mockResolvedValueOnce(
+      jsonResponse({ error: "internal" }, 503),
+    );
+
+    await expect(h.connection.login("token")).resolves.toBeNull();
+
+    expect(h.sockets).toHaveLength(1);
+    expect(socket.close).not.toHaveBeenCalled();
+    expect(h.events.statuses).toHaveBeenLastCalledWith("connected");
+  });
+
   it("keeps the old room socket open until a new-token login settles", async () => {
     const h = harness();
     await h.connection.login("old-token");
