@@ -290,6 +290,7 @@ export type ErrorCode =
   | "not_in_room"
   | "wrong_phase"
   | "not_host"
+  | "not_alive"
   | "invalid_target"
   | "already_voted"
   | "guess_not_allowed"
