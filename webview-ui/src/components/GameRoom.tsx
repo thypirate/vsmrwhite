@@ -9,6 +9,7 @@ import {
   guessSnapshotAfterSend,
   guessText,
   shouldAllowGuess,
+  shouldClearTypingTimer,
   shouldSendTypingStop,
   type MatchState,
 } from "../match";
@@ -60,6 +61,7 @@ export default function GameRoom({
     null,
   );
   const typingActiveRef = useRef(false);
+  const typingMatchIdRef = useRef(snapshot.matchId);
   const errorSequenceRef = useRef(match.errorSequence);
   const bottomRef = useRef<HTMLDivElement>(null);
   const syncKeyRef = useRef<string | null>(null);
@@ -122,6 +124,29 @@ export default function GameRoom({
     setInput("");
     setGuessInput("");
   }, [snapshot.matchId, snapshot.round]);
+
+  useEffect(() => {
+    const previousMatchId = typingMatchIdRef.current;
+    typingMatchIdRef.current = snapshot.matchId;
+    if (
+      !shouldClearTypingTimer(previousMatchId, snapshot.matchId)
+    ) {
+      return;
+    }
+    if (typingTimer.current) clearTimeout(typingTimer.current);
+    typingTimer.current = null;
+    typingActiveRef.current = false;
+    setIsTyping(false);
+  }, [snapshot.matchId]);
+
+  useEffect(
+    () => () => {
+      if (typingTimer.current) clearTimeout(typingTimer.current);
+      typingTimer.current = null;
+      typingActiveRef.current = false;
+    },
+    [],
+  );
 
   useEffect(() => {
     const previousErrorSequence = errorSequenceRef.current;

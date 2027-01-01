@@ -124,6 +124,13 @@ export function shouldSendTypingStop(
   return phase === "writing";
 }
 
+export function shouldClearTypingTimer(
+  previousMatchId: string,
+  currentMatchId: string,
+): boolean {
+  return previousMatchId !== currentMatchId;
+}
+
 export function clueText(value: string): string | null {
   const text = value.trim();
   if (!text || text.length > MAX_CLUE_LENGTH) return null;

@@ -16,6 +16,7 @@ import {
   guessSnapshotAfterSend,
   guessText,
   shouldAllowGuess,
+  shouldClearTypingTimer,
   shouldSendTypingStop,
 } from "../../webview-ui/src/match";
 
@@ -78,6 +79,11 @@ function clue(id: string, text: string): ChatMessageEvent {
 }
 
 describe("server-owned match state", () => {
+  it("clears typing timers when the match identity changes", () => {
+    expect(shouldClearTypingTimer("match-1", "match-1")).toBe(false);
+    expect(shouldClearTypingTimer("match-1", "match-2")).toBe(true);
+  });
+
   it("limits guesses and reopens them after a server error", () => {
     const guessSnapshot = snapshot({ phase: "guess" });
     const submitted = guessSnapshotAfterSend(guessSnapshot, true);
