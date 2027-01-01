@@ -681,10 +681,33 @@ describe("WebSocket generations", () => {
     expect(old.sent).toHaveLength(1);
     expect(current.sent).toHaveLength(0);
     expect(current.close).not.toHaveBeenCalled();
-    expect(h.connection.send({ type: "sync" })).toBe(false);
     expect([...h.timers.values()]).toEqual([
       expect.objectContaining({ delay: 10_000 }),
     ]);
+
+    current.open();
+    current.message({
+      type: "snapshot",
+      serverTime: 1_000,
+      matchId: "match-1",
+      code: "GHJKLM",
+      language: "pt",
+      status: "waiting",
+      phase: "waiting",
+      round: 0,
+      deadline: null,
+      hostId: "user-1",
+      maxPlayers: 10,
+      roster: [],
+      clues: [],
+      lastResult: null,
+      myVote: null,
+      myRole: null,
+      word: null,
+      whiteId: null,
+      winner: null,
+    });
+    expect(h.connection.send({ type: "sync" })).toBe(true);
   });
 
   it("bounds handshakes and schedules retry only from close", async () => {

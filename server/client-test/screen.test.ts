@@ -60,6 +60,43 @@ describe("screen wiring", () => {
     expect(app).not.toContain("tokenRef");
   });
 
+  it("keeps only the latest busy request responsible for unlocking", async () => {
+    const app = await source("../../webview-ui/src/App.tsx");
+    const refreshStart = app.indexOf(
+      "const refreshSession = useCallback(async () => {",
+    );
+    const refreshEnd = app.indexOf("\n  const snapshot =", refreshStart);
+    const createStart = app.indexOf(
+      "const createRoom = useCallback(async () => {",
+      refreshEnd,
+    );
+    const createEnd = app.indexOf("\n  const joinRoom =", createStart);
+
+    expect(app).toContain("const busyGenerationRef = useRef(0);");
+    for (const request of [
+      app.slice(refreshStart, refreshEnd),
+      app.slice(createStart, createEnd),
+    ]) {
+      expect(request).toContain(
+        "const generation = ++busyGenerationRef.current;",
+      );
+      expect(request).toContain(
+        "if (generation === busyGenerationRef.current) setBusy(false);",
+      );
+    }
+  });
+
+  it("clears an old login error only after the new login succeeds", async () => {
+    const app = await source("../../webview-ui/src/App.tsx");
+    const tokenStart = app.indexOf('message.type === "github_token"');
+    const sessionStart = app.indexOf("if (!session)", tokenStart);
+    const clearError = app.indexOf("setError(null);", sessionStart);
+    const setUser = app.indexOf("setUser(session.user);", sessionStart);
+
+    expect(clearError).toBeGreaterThan(sessionStart);
+    expect(setUser).toBeGreaterThan(clearError);
+  });
+
   it("uses connection and lobby rules in App and Lobby", async () => {
     const [app, lobby] = await Promise.all([
       source("../../webview-ui/src/App.tsx"),

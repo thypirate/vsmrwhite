@@ -80,6 +80,7 @@ export default function App() {
   const connectionRef = useRef<MrWhiteConnection | null>(null);
   const snapshotRef = useRef<Snapshot | null>(null);
   const loginGenerationRef = useRef(0);
+  const busyGenerationRef = useRef(0);
 
   const clearRoom = useCallback(() => {
     snapshotRef.current = null;
@@ -181,6 +182,7 @@ export default function App() {
           if (!connection.isLoggedIn()) setView("login");
           return;
         }
+        setError(null);
         setUser(session.user);
         setLeaderboard(session.leaderboard);
         applySuccessfulLogin(
@@ -237,9 +239,10 @@ export default function App() {
 
   const refreshSession = useCallback(async () => {
     if (!connectionRef.current) return;
+    const generation = ++busyGenerationRef.current;
     setBusy(true);
     const session = await connectionRef.current.refreshSession();
-    setBusy(false);
+    if (generation === busyGenerationRef.current) setBusy(false);
     if (!session) return;
     setUser(session.user);
     setLeaderboard(session.leaderboard);
@@ -289,13 +292,14 @@ export default function App() {
     ) {
       return;
     }
+    const generation = ++busyGenerationRef.current;
     setBusy(true);
     setError(null);
     const code = await connectionRef.current.createRoom(language);
     if (code && connectionRef.current.connectRoom(code)) {
       setJoining(true);
     }
-    setBusy(false);
+    if (generation === busyGenerationRef.current) setBusy(false);
   }, [busy, joining, language]);
 
   const joinRoom = useCallback((value: string) => {
