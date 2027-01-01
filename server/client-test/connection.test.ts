@@ -231,6 +231,79 @@ describe("HTTP transport", () => {
 });
 
 describe("WebSocket generations", () => {
+  it("reconnects if a sync has no server response", async () => {
+    const h = harness();
+    await h.connection.login("token");
+    h.connection.connectRoom("ABCDEF");
+    const socket = h.sockets[0];
+    socket.open();
+    socket.message({
+      type: "snapshot",
+      serverTime: 1_000,
+      matchId: "match-1",
+      code: "ABC234",
+      language: "pt",
+      status: "playing",
+      phase: "writing",
+      round: 1,
+      deadline: 41_000,
+      hostId: "user-1",
+      maxPlayers: 10,
+      roster: [],
+      clues: [],
+      lastResult: null,
+      myVote: null,
+      myRole: "civilian",
+      word: "island",
+      whiteId: null,
+      winner: null,
+    });
+
+    expect(h.connection.sync()).toBe(true);
+    expect(JSON.parse(socket.sent[1])).toEqual({ type: "sync" });
+    expect([...h.timers.values()]).toEqual([
+      expect.objectContaining({ delay: 10_000 }),
+    ]);
+    h.runTimers();
+    expect(socket.close).toHaveBeenCalledOnce();
+    socket.closeFromServer(1006);
+    expect([...h.timers.values()]).toEqual([
+      expect.objectContaining({ delay: 1_000 }),
+    ]);
+  });
+
+  it("clears a sync timeout when a snapshot arrives", async () => {
+    const h = harness();
+    await h.connection.login("token");
+    h.connection.connectRoom("ABCDEF");
+    const socket = h.sockets[0];
+    socket.open();
+    expect(h.connection.sync()).toBe(true);
+    socket.message({
+      type: "snapshot",
+      serverTime: 1_000,
+      matchId: "match-1",
+      code: "ABC234",
+      language: "pt",
+      status: "playing",
+      phase: "writing",
+      round: 1,
+      deadline: 41_000,
+      hostId: "user-1",
+      maxPlayers: 10,
+      roster: [],
+      clues: [],
+      lastResult: null,
+      myVote: null,
+      myRole: "civilian",
+      word: "island",
+      whiteId: null,
+      winner: null,
+    });
+
+    expect(h.timers).toHaveLength(0);
+  });
+
   it("starts and enforces the socket handshake limit before open", async () => {
     const h = harness();
     await h.connection.login("token");

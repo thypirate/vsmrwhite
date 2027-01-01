@@ -6,20 +6,22 @@ import React, {
   useState,
 } from "react";
 import type {
-  GameEndMessage,
   Language,
   ServerMessage,
   Snapshot,
 } from "../../shared/protocol";
 import { MrWhiteConnection } from "./connection";
 import { errorCopy, normalizeRoomCode, snapshotToRoom } from "./lobby";
-import { vscode } from "./vscode";
 import {
-  type AppView,
-  type ChatMessage,
-  type GameState,
-  type LeaderboardEntry,
-  type User,
+  applyMatchMessage,
+  createMatchState,
+  type MatchState,
+} from "./match";
+import { vscode } from "./vscode";
+import type {
+  AppView,
+  LeaderboardEntry,
+  User,
 } from "./types";
 import Login from "./components/Login";
 import Lobby from "./components/Lobby";
@@ -41,33 +43,10 @@ type ConnectionStatus =
   | "connected"
   | "error";
 
-interface TypingUser {
-  id: string;
-  username: string;
-}
-
-const DEFAULT_GAME_STATE: GameState = {
-  phase: "start",
-  round: 1,
-  word: null,
-  isMrWhite: false,
-  messages: [],
-  typingUsers: [],
-  votes: {},
-  eliminatedPlayer: null,
-  isMrWhiteRevealed: false,
-  winner: null,
-  revealedWord: null,
-  timerDuration: 40,
-};
-
 export default function App() {
   const [view, setView] = useState<AppView>("loading");
   const [user, setUser] = useState<User | null>(null);
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [gameEnd, setGameEnd] = useState<GameEndMessage | null>(null);
-  const [extraClues, setExtraClues] = useState<ChatMessage[]>([]);
-  const [typingUsers, setTypingUsers] = useState<TypingUser[]>([]);
+  const [match, setMatch] = useState<MatchState>(createMatchState);
   const [status, setStatus] =
     useState<ConnectionStatus>("disconnected");
   const [error, setError] = useState<string | null>(null);
@@ -82,10 +61,8 @@ export default function App() {
 
   const clearRoom = useCallback(() => {
     snapshotRef.current = null;
-    setSnapshot(null);
-    setGameEnd(null);
-    setExtraClues([]);
-    setTypingUsers([]);
+    setMatch(createMatchState());
+    setBusy(false);
   }, []);
 
   const clearSession = useCallback(() => {
@@ -99,68 +76,21 @@ export default function App() {
 
   const applyServerMessage = useCallback(
     (message: ServerMessage) => {
-      switch (message.type) {
-        case "snapshot": {
-          const previous = snapshotRef.current;
-          if (!previous || previous.matchId !== message.matchId) {
-            setGameEnd(null);
-            setExtraClues([]);
-          }
-          snapshotRef.current = message;
-          setSnapshot(message);
-          setTypingUsers([]);
-          setBusy(false);
-          setError(null);
-          setView(
-            message.status === "waiting" ? "lobby" : "game",
-          );
-          break;
-        }
-        case "game_end":
-          if (
-            snapshotRef.current &&
-            snapshotRef.current.matchId === message.matchId
-          ) {
-            setGameEnd(message);
-          }
-          break;
-        case "chat_message":
-          setExtraClues((current) =>
-            current.some((clue) => clue.id === message.message.id)
-              ? current
-              : [
-                  ...current,
-                  {
-                    id: message.message.id,
-                    userId: message.message.playerId,
-                    username: message.message.username,
-                    avatarUrl: message.message.avatarUrl,
-                    content: message.message.text,
-                    timestamp: new Date(message.message.at).toISOString(),
-                    type: "message",
-                  },
-                ],
-          );
-          break;
-        case "typing":
-          setTypingUsers((current) =>
-            current.some((player) => player.id === message.userId)
-              ? current
-              : [
-                  ...current,
-                  { id: message.userId, username: message.username },
-                ],
-          );
-          break;
-        case "stop_typing":
-          setTypingUsers((current) =>
-            current.filter((player) => player.id !== message.userId),
-          );
-          break;
-        case "error":
-          setError(errorCopy(message.code));
-          break;
+      if (message.type === "snapshot") {
+        snapshotRef.current = message;
+        setMatch((current) => applyMatchMessage(current, message));
+        setView(
+          message.status === "waiting" ? "lobby" : "game",
+        );
+        setBusy(false);
+        setError(null);
+        return;
       }
+      if (message.type === "error") {
+        setError(errorCopy(message.code));
+        return;
+      }
+      setMatch((current) => applyMatchMessage(current, message));
     },
     [],
   );
@@ -263,76 +193,11 @@ export default function App() {
     );
   }, []);
 
+  const snapshot = match.snapshot;
   const room = useMemo(
     () => (snapshot ? snapshotToRoom(snapshot) : null),
     [snapshot],
   );
-
-  const gameState = useMemo<GameState>(() => {
-    if (!snapshot || !room) return DEFAULT_GAME_STATE;
-    const eliminated = snapshot.lastResult
-      ? room.players.find(
-          (player) =>
-            player.id === snapshot.lastResult?.eliminatedId,
-        ) ?? null
-      : null;
-    const snapshotMessages: ChatMessage[] = snapshot.clues.map((clue) => ({
-      id: clue.id,
-      userId: clue.playerId,
-      username: clue.username,
-      avatarUrl: clue.avatarUrl,
-      content: clue.text,
-      timestamp: new Date(clue.at).toISOString(),
-      type: "message",
-    }));
-    const messages = [
-      ...new Map(
-        [...snapshotMessages, ...extraClues].map((clue) => [
-          clue.id,
-          clue,
-        ]),
-      ).values(),
-    ];
-    const phase =
-      snapshot.phase === "voting"
-        ? "vote"
-        : snapshot.phase === "writing"
-          ? "start"
-          : "result";
-    const winner = gameEnd?.winner ?? snapshot.winner;
-    return {
-      phase,
-      round: snapshot.round,
-      word: snapshot.word,
-      isMrWhite: snapshot.myRole === "mr_white",
-      messages,
-      typingUsers,
-      votes: snapshot.lastResult
-        ? Object.fromEntries(
-            snapshot.lastResult.ballots.map((ballot) => [
-              ballot.voterId,
-              ballot.targetId,
-            ]),
-          )
-        : {},
-      eliminatedPlayer: eliminated,
-      isMrWhiteRevealed:
-        snapshot.lastResult?.captured ?? snapshot.whiteId !== null,
-      winner,
-      revealedWord: winner
-        ? (gameEnd?.word ?? snapshot.word)
-        : null,
-      timerDuration:
-        snapshot.deadline === null
-          ? 0
-          : Math.max(
-              0,
-              Math.ceil(
-                (snapshot.deadline - snapshot.serverTime) / 1_000,
-              ),
-            ),
-    };
-  }, [extraClues, gameEnd, room, snapshot, typingUsers]);
 
   const sendStamped = useCallback(
     (
@@ -344,15 +209,21 @@ export default function App() {
     ) => {
       const current = snapshotRef.current;
       if (!current) return false;
-      return connectionRef.current?.send({
-        type: action,
-        matchId: current.matchId,
-        round: current.round,
-        phase: current.phase,
-      }) ?? false;
+      return (
+        connectionRef.current?.send({
+          type: action,
+          matchId: current.matchId,
+          round: current.round,
+          phase: current.phase,
+        }) ?? false
+      );
     },
     [],
   );
+
+  const sync = useCallback(() => {
+    connectionRef.current?.sync();
+  }, []);
 
   const createRoom = useCallback(async () => {
     if (!connectionRef.current) return;
@@ -432,8 +303,8 @@ export default function App() {
       <GameRoom
         user={user}
         room={room}
-        gameState={gameState}
-        setGameState={() => undefined}
+        snapshot={snapshot}
+        match={match}
         onSendMessage={(message) =>
           connectionRef.current?.send({
             type: "chat",
@@ -470,6 +341,7 @@ export default function App() {
           setView("lobby");
           void refreshSession();
         }}
+        onSync={sync}
       />
     );
   }

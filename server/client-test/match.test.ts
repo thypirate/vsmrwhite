@@ -1,0 +1,286 @@
+import { describe, expect, it } from "vitest";
+import { readFile } from "node:fs/promises";
+import type {
+  ChatMessageEvent,
+  GameEndMessage,
+  Snapshot,
+} from "../../shared/protocol";
+import {
+  applyMatchMessage,
+  createMatchState,
+  countdownMilliseconds,
+} from "../../webview-ui/src/match";
+
+function snapshot(
+  overrides: Partial<Snapshot> = {},
+): Snapshot {
+  return {
+    type: "snapshot",
+    serverTime: 60_000,
+    matchId: "match-1",
+    code: "ABC234",
+    language: "pt",
+    status: "playing",
+    phase: "writing",
+    round: 1,
+    deadline: 100_000,
+    hostId: "player-1",
+    maxPlayers: 10,
+    roster: [
+      {
+        id: "player-1",
+        username: "<host>",
+        avatarUrl: "https://avatars.githubusercontent.com/u/1",
+        isHost: true,
+        isAlive: true,
+        connected: true,
+      },
+      {
+        id: "player-2",
+        username: "other",
+        avatarUrl: "https://avatars.githubusercontent.com/u/2",
+        isHost: false,
+        isAlive: true,
+        connected: true,
+      },
+    ],
+    clues: [],
+    lastResult: null,
+    myVote: null,
+    myRole: "civilian",
+    word: "island",
+    whiteId: null,
+    winner: null,
+    ...overrides,
+  };
+}
+
+function clue(id: string, text: string): ChatMessageEvent {
+  return {
+    type: "chat_message",
+    message: {
+      id,
+      playerId: "player-2",
+      username: "<script>player</script>",
+      avatarUrl: "http://127.0.0.1:8788/local-avatar/player-2.png",
+      text,
+      at: 61_000,
+    },
+  };
+}
+
+describe("server-owned match state", () => {
+  it("uses the server deadline and clock offset for the countdown", () => {
+    const state = applyMatchMessage(
+      createMatchState(),
+      snapshot(),
+      1_000,
+    );
+
+    expect(countdownMilliseconds(state, 31_000)).toBe(10_000);
+    expect(countdownMilliseconds(state, 41_000)).toBe(0);
+    expect(state.snapshot?.phase).toBe("writing");
+  });
+
+  it("does not advance phase or round when local time reaches the deadline", () => {
+    const state = applyMatchMessage(
+      createMatchState(),
+      snapshot(),
+      1_000,
+    );
+    const afterDeadline = applyMatchMessage(
+      state,
+      {
+        type: "error",
+        code: "wrong_phase",
+      },
+      50_000,
+    );
+
+    expect(countdownMilliseconds(afterDeadline, 50_000)).toBe(0);
+    expect(afterDeadline.snapshot).toMatchObject({
+      phase: "writing",
+      round: 1,
+    });
+  });
+
+  it("deduplicates a clue from a snapshot and chat_message", () => {
+    const started = applyMatchMessage(
+      createMatchState(),
+      snapshot(),
+      900,
+    );
+    const first = applyMatchMessage(
+      started,
+      clue("clue-1", "<img src=x onerror=alert(1)>"),
+      1_000,
+    );
+    const second = applyMatchMessage(
+      first,
+      snapshot({
+        clues: [
+          {
+            id: "clue-1",
+            playerId: "player-2",
+            username: "<script>player</script>",
+            avatarUrl: "http://127.0.0.1:8788/local-avatar/player-2.png",
+            text: "<img src=x onerror=alert(1)>",
+            at: 61_000,
+          },
+        ],
+      }),
+      2_000,
+    );
+
+    expect(second.clues).toHaveLength(1);
+    expect(second.clues[0]).toMatchObject({
+      id: "clue-1",
+      text: "<img src=x onerror=alert(1)>",
+      username: "<script>player</script>",
+    });
+  });
+
+  it("renders names and clues without a raw HTML API", async () => {
+    const source = await readFile(
+      new URL(
+        "../../webview-ui/src/components/GameRoom.tsx",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    expect(source).not.toContain("dangerouslySetInnerHTML");
+    expect(source).toContain("{message.text}");
+    expect(source).toContain("{message.username}");
+    expect(source).toContain("<span>{player.username}</span>");
+  });
+
+  it("shows one ending for repeated messages and reconnect snapshots", () => {
+    const start = applyMatchMessage(
+      createMatchState(),
+      snapshot(),
+      1_000,
+    );
+    const end: GameEndMessage = {
+      type: "game_end",
+      matchId: "match-1",
+      winner: "civilians",
+      word: "island",
+      whiteId: "player-2",
+      round: 3,
+      at: 90_000,
+      lastResult: {
+        round: 3,
+        eliminatedId: "player-2",
+        captured: true,
+        ballots: [],
+      },
+    };
+    const first = applyMatchMessage(start, end, 2_000);
+    const repeated = applyMatchMessage(first, { ...end }, 3_000);
+    const reconnect = applyMatchMessage(
+      repeated,
+      snapshot({
+        status: "finished",
+        phase: "finished",
+        round: 3,
+        deadline: null,
+        winner: "civilians",
+        word: "island",
+        whiteId: "player-2",
+      }),
+      4_000,
+    );
+
+    expect(first.ending).toBe(end);
+    expect(repeated.ending).toBe(first.ending);
+    expect(reconnect.ending).toBe(first.ending);
+  });
+
+  it("ignores an ending from an old match", () => {
+    const old = applyMatchMessage(
+      createMatchState(),
+      snapshot(),
+      1_000,
+    );
+    const current = applyMatchMessage(
+      old,
+      snapshot({
+        matchId: "match-2",
+        code: "ZX9876",
+      }),
+      2_000,
+    );
+
+    expect(
+      applyMatchMessage(
+        current,
+        {
+          type: "game_end",
+          matchId: "match-1",
+          winner: "mr_white",
+          word: "old",
+          whiteId: "player-2",
+          round: 9,
+          at: 90_000,
+          lastResult: {
+            round: 9,
+            eliminatedId: "player-1",
+            captured: false,
+            ballots: [],
+          },
+        },
+        3_000,
+      ).ending,
+    ).toBeNull();
+  });
+
+  it("clears clues, typing and endings when the room or match changes", () => {
+    let state = createMatchState();
+    state = applyMatchMessage(state, snapshot(), 1_000);
+    state = applyMatchMessage(
+      state,
+      clue("clue-1", "first room"),
+      1_100,
+    );
+    state = applyMatchMessage(
+      state,
+      { type: "typing", userId: "player-2", username: "other" },
+      1_200,
+    );
+    state = applyMatchMessage(
+      state,
+      {
+        type: "game_end",
+        matchId: "match-1",
+        winner: "mr_white",
+        word: "island",
+        whiteId: "player-2",
+        round: 1,
+        at: 90_000,
+        lastResult: {
+          round: 1,
+          eliminatedId: "player-1",
+          captured: false,
+          ballots: [],
+        },
+      },
+      1_300,
+    );
+
+    const next = applyMatchMessage(
+      state,
+      snapshot({
+        matchId: "match-2",
+        code: "ZX9876",
+        phase: "waiting",
+        status: "waiting",
+        deadline: null,
+      }),
+      2_000,
+    );
+
+    expect(next.clues).toEqual([]);
+    expect(next.typingUsers).toEqual([]);
+    expect(next.ending).toBeNull();
+  });
+});

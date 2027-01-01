@@ -279,6 +279,16 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
   text-align: center;
   flex-shrink: 0;
 }
+.countdown {
+  padding: 6px 12px;
+  background: #0d0d0d;
+  border-bottom: 1px solid #1e1e1e;
+  color: var(--vscode-editorWarning-foreground, #cca700);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  font-size: 12px;
+  flex-shrink: 0;
+}
 .vote-phase { background: #2a2d1e; color: #cca700; }
 .result-phase.caught { background: #1a2d1a; color: #89d185; }
 .result-phase.wrong { background: #2d1a1a; color: #f48771; }

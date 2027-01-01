@@ -1,25 +1,32 @@
-import React, { useState, useEffect, useRef } from "react";
-import { User, Room, GameState, ChatMessage, Player } from "../types";
+import React, { useEffect, useRef, useState } from "react";
+import type { Snapshot } from "../../../shared/protocol";
+import {
+  countdownMilliseconds,
+  type MatchState,
+} from "../match";
+import type { Player, Room, User } from "../types";
+import Avatar from "./Avatar";
 
 interface GameRoomProps {
   user: User;
   room: Room;
-  gameState: GameState;
-  setGameState: React.Dispatch<React.SetStateAction<GameState>>;
-  onSendMessage: (msg: string) => void;
+  snapshot: Snapshot;
+  match: MatchState;
+  onSendMessage: (message: string) => void;
   onTypingStart: () => void;
   onTypingStop: () => void;
   onVote: (targetId: string) => void;
   onGuessWord: (word: string) => void;
   onStartVote: () => void;
   onBackToLobby: () => void;
+  onSync: () => void;
 }
 
 export default function GameRoom({
   user,
   room,
-  gameState,
-  setGameState,
+  snapshot,
+  match,
   onSendMessage,
   onTypingStart,
   onTypingStop,
@@ -27,123 +34,108 @@ export default function GameRoom({
   onGuessWord,
   onStartVote,
   onBackToLobby,
+  onSync,
 }: GameRoomProps) {
-  const {
-    phase,
-    word,
-    isMrWhite,
-    messages,
-    typingUsers,
-    eliminatedPlayer,
-    isMrWhiteRevealed,
-    winner,
-    revealedWord,
-  } = gameState;
-
   const [input, setInput] = useState("");
   const [guessInput, setGuessInput] = useState("");
-  const [voted, setVoted] = useState<string | null>(null);
-  const [isTyping, setIsTyping] = useState(false);
-  const [voteTimeLeft, setVoteTimeLeft] = useState<number | null>(null);
-  const [fuseDuration, setFuseDuration] = useState<number>(40);
-  const [fuseKey, setFuseKey] = useState(0);
   const [guessSent, setGuessSent] = useState(false);
-
-  const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const voteIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [isTyping, setIsTyping] = useState(false);
+  const [localNow, setLocalNow] = useState(Date.now());
+  const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const typingActiveRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement>(null);
-  const isHost = room.hostId === user.id;
-  const isAlive = room.players.find((p) => p.id === user.id)?.isAlive ?? true;
+  const syncKeyRef = useRef<string | null>(null);
+
+  const isHost = snapshot.hostId === user.id;
+  const me = room.players.find((player) => player.id === user.id);
+  const isAlive = me?.isAlive ?? false;
+  const isMrWhite = snapshot.myRole === "mr_white";
+  const remainingMs = countdownMilliseconds(match, localNow);
+  const secondsLeft = Math.ceil(remainingMs / 1_000);
+  const elapsedDeadlineKey =
+    snapshot.deadline === null
+      ? null
+      : `${snapshot.matchId}:${snapshot.phase}:${snapshot.round}:${snapshot.deadline}`;
+
+  useEffect(() => {
+    setLocalNow(Date.now());
+    const timer = setInterval(() => setLocalNow(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, [
+    snapshot.matchId,
+    snapshot.deadline,
+    snapshot.phase,
+    match.serverOffsetMs,
+  ]);
+
+  useEffect(() => {
+    syncKeyRef.current = null;
+  }, [elapsedDeadlineKey]);
+
+  useEffect(() => {
+    if (!elapsedDeadlineKey) return;
+    const syncIfVisible = () => {
+      if (
+        document.visibilityState === "visible" &&
+        syncKeyRef.current !== elapsedDeadlineKey
+      ) {
+        syncKeyRef.current = elapsedDeadlineKey;
+        onSync();
+      }
+    };
+    const delay = countdownMilliseconds(match);
+    const timer = setTimeout(syncIfVisible, delay);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") onSync();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [elapsedDeadlineKey, match, onSync]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+  }, [match.clues.length]);
 
-  // Reset vote indicator when phase changes
-  useEffect(() => {
-    if (phase === "result") {
-      // Automatically advance from result to next round after a delay
-      setTimeout(() => {
-        setGameState((prev) => ({
-          ...prev,
-          phase: "start",
-          round: prev.round + 1,
-        }));
-      }, 6000);
-    }
-    setVoted(null);
-  }, [phase]);
-
-  //if isMrWhiteRevealed use the votetimer for guess input, if timer is up and guess is not sent, civilians win, so show guess input as disabled with hint
-  useEffect(() => {
-    if (isMrWhiteRevealed && isMrWhite && !guessSent) {
-      setVoteTimeLeft(gameState.timerDuration);
-      const timer = setTimeout(() => {
-        if (!guessSent) {
-          setGuessSent(true);
-        }
-      }, gameState.timerDuration * 1000);
-      return () => clearTimeout(timer);
-    }
-  }, [isMrWhiteRevealed, isMrWhite, gameState.timerDuration, guessSent]);
-
-  //update player list when room changes
-  useEffect(() => {
-    // if player is disconnected during vote phase, reset vote to prevent stuck votes
-    if (phase === "vote") {
-      setGameState((prev) => ({
-        ...prev,
-        phase: "vote",
-      }));
-    }
-    setVoted(null);
-  }, [room.players]);
-
-  // Phase countdown — seeded with server-provided duration
-  useEffect(() => {
-    if (voteIntervalRef.current) {
-      clearInterval(voteIntervalRef.current);
-      voteIntervalRef.current = null;
-    }
-    if (phase === "vote" || phase === "start") {
-      const duration = gameState.timerDuration;
-      setFuseDuration(duration);
-      setFuseKey((k) => k + 1);
-      setVoteTimeLeft(duration);
-      voteIntervalRef.current = setInterval(() => {
-        setVoteTimeLeft((prev) => {
-          if (prev === null || prev <= 1) {
-            clearInterval(voteIntervalRef.current!);
-            voteIntervalRef.current = null;
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    } else {
-      setVoteTimeLeft(null);
-    }
-    return () => {
-      if (voteIntervalRef.current) clearInterval(voteIntervalRef.current);
-    };
-  }, [phase, gameState.timerDuration]);
-
-  // Reset guessSent on new round
   useEffect(() => {
     setGuessSent(false);
-  }, [gameState.round]);
+    setInput("");
+    setGuessInput("");
+  }, [snapshot.matchId, snapshot.round]);
 
-  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setInput(e.target.value);
+  useEffect(() => {
+    if (snapshot.phase === "writing" || !isTyping) return;
+    if (typingTimer.current) clearTimeout(typingTimer.current);
+    typingTimer.current = null;
+    typingActiveRef.current = false;
+    setIsTyping(false);
+    onTypingStop();
+  }, [isTyping, onTypingStop, snapshot.phase]);
+
+  const stopTyping = () => {
+    if (!typingActiveRef.current) return;
+    typingActiveRef.current = false;
+    setIsTyping(false);
+    onTypingStop();
+    if (typingTimer.current) clearTimeout(typingTimer.current);
+    typingTimer.current = null;
+  };
+
+  const handleInputChange = (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    setInput(event.target.value);
     if (!isTyping) {
+      typingActiveRef.current = true;
       setIsTyping(true);
       onTypingStart();
     }
     if (typingTimer.current) clearTimeout(typingTimer.current);
-    typingTimer.current = setTimeout(() => {
-      setIsTyping(false);
-      onTypingStop();
-    }, 1500);
+    typingTimer.current = setTimeout(stopTyping, 1_500);
   };
 
   const handleSend = () => {
@@ -151,39 +143,25 @@ export default function GameRoom({
     if (!trimmed) return;
     onSendMessage(trimmed);
     setInput("");
-    if (isTyping) {
-      setIsTyping(false);
-      onTypingStop();
-      if (typingTimer.current) clearTimeout(typingTimer.current);
-    }
+    stopTyping();
   };
 
-  const handleVote = (targetId: string) => {
-    if (voted || targetId === user.id || !isAlive) return;
-    setVoted(targetId);
-    onVote(targetId);
-  };
-
-  const othersTyping = typingUsers.filter((u) => u.id !== user.id);
-
-  // Game-over overlay
-  if (winner) {
-    const won = (winner === "mr_white") === isMrWhite;
+  if (match.ending) {
+    const won =
+      (match.ending.winner === "mr_white") === isMrWhite;
     return (
       <div className="game-over-overlay">
         <div className="game-over-card">
           <span className="go-emoji">{won ? "🏆" : "💀"}</span>
           <h2>{won ? "You won!" : "You lost!"}</h2>
           <p className="go-result">
-            {winner === "civilians"
+            {match.ending.winner === "civilians"
               ? "The civilians caught Mr. White!"
               : "Mr. White escaped!"}
           </p>
-          {revealedWord && (
-            <p className="go-word">
-              The word was: <strong>{revealedWord}</strong>
-            </p>
-          )}
+          <p className="go-word">
+            The word was: <strong>{match.ending.word}</strong>
+          </p>
           <button className="btn-primary" onClick={onBackToLobby}>
             Back to Lobby
           </button>
@@ -192,9 +170,19 @@ export default function GameRoom({
     );
   }
 
+  const eliminated = snapshot.lastResult
+    ? room.players.find(
+        (player) => player.id === snapshot.lastResult?.eliminatedId,
+      )
+    : null;
+  const caughtWhiteCanGuess =
+    snapshot.phase === "guess" &&
+    isMrWhite &&
+    eliminated?.id === user.id &&
+    snapshot.lastResult?.captured === true;
+
   return (
     <div className="game-room">
-      {/* Word banner */}
       <div className={`word-banner ${isMrWhite ? "is-mr-white" : ""}`}>
         {isMrWhite ? (
           <span>
@@ -202,53 +190,63 @@ export default function GameRoom({
           </span>
         ) : (
           <span>
-            Word: <strong>{word}</strong>
+            Word: <strong>{snapshot.word}</strong>
           </span>
         )}
       </div>
 
-      {(phase === "vote" || phase === "start") &&
-        voteTimeLeft !== null &&
-        voteTimeLeft > 0 && (
-          <BurningFuse key={fuseKey} durationSec={fuseDuration} />
-        )}
-
-      {phase === "result" && eliminatedPlayer && (
-        <div
-          className={`phase-bar result-phase ${isMrWhiteRevealed ? "caught" : "wrong"}`}
-        >
-          {isMrWhiteRevealed
-            ? `${eliminatedPlayer.username} was Mr. White!`
-            : `${eliminatedPlayer.username} was innocent — the hunt continues`}
+      {snapshot.deadline !== null && (
+        <div className="countdown" aria-live="polite">
+          {secondsLeft > 0
+            ? `${secondsLeft}s remaining`
+            : "Waiting for server…"}
         </div>
       )}
 
-      {/* Players strip */}
+      {snapshot.phase === "result" && eliminated && (
+        <div
+          className={`phase-bar result-phase ${
+            snapshot.lastResult?.captured ? "caught" : "wrong"
+          }`}
+        >
+          {snapshot.lastResult?.captured
+            ? `${eliminated.username} was Mr. White!`
+            : `${eliminated.username} was innocent — the hunt continues`}
+        </div>
+      )}
+
+      {snapshot.phase === "guess" && eliminated && (
+        <div className="phase-bar result-phase caught">
+          {eliminated.username} was Mr. White! Waiting for the guess…
+        </div>
+      )}
+
       <div className="players-strip">
-        {room.players.map((p) => (
+        {room.players.map((player) => (
           <PlayerChip
-            key={p.id}
-            player={p}
-            isMe={p.id === user.id}
-            phase={phase}
-            voted={voted}
+            key={player.id}
+            player={player}
+            isMe={player.id === user.id}
+            phase={snapshot.phase}
+            votedFor={snapshot.myVote}
             voterIsAlive={isAlive}
-            onVote={handleVote}
+            onVote={onVote}
           />
         ))}
       </div>
 
-      {/* Messages */}
       <div className="messages-area">
-        {messages.map((msg) => (
+        {match.clues.map((message) => (
           <ChatBubble
-            key={msg.id}
-            message={msg}
-            isOwn={msg.userId === user.id}
+            key={message.id}
+            message={message}
+            isOwn={message.playerId === user.id}
           />
         ))}
 
-        {othersTyping.length > 0 && (
+        {match.typingUsers.filter(
+          (typing) => typing.id !== user.id,
+        ).length > 0 && (
           <div className="typing-indicator">
             <span className="typing-dots">
               <span />
@@ -256,8 +254,16 @@ export default function GameRoom({
               <span />
             </span>
             <span className="typing-label">
-              {othersTyping.map((u) => u.username).join(", ")}{" "}
-              {othersTyping.length === 1 ? "is" : "are"} typing…
+              {match.typingUsers
+                .filter((typing) => typing.id !== user.id)
+                .map((typing) => typing.username)
+                .join(", ")}{" "}
+              {match.typingUsers.filter(
+                (typing) => typing.id !== user.id,
+              ).length === 1
+                ? "is"
+                : "are"}{" "}
+              typing…
             </span>
           </div>
         )}
@@ -265,133 +271,81 @@ export default function GameRoom({
         <div ref={bottomRef} />
       </div>
 
-      {/* Mr. White guess input (shown after being eliminated) */}
-      {isMrWhite &&
-        isMrWhiteRevealed &&
-        eliminatedPlayer?.id === user.id &&
-        !winner && (
-          <div className="guess-zone">
-            {guessSent ? (
-              <p className="hint">Guess submitted — waiting for result…</p>
-            ) : (
-              <>
-                <p>You were caught! Guess the word to win:</p>
-                <div className="input-row">
-                  <input
-                    className="input"
-                    value={guessInput}
-                    onChange={(e) => setGuessInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && guessInput.trim()) {
-                        setGuessSent(true);
-                        onGuessWord(guessInput.trim());
-                      }
-                    }}
-                    placeholder="Your guess…"
-                    autoFocus
-                  />
-                  <button
-                    className="btn-primary"
-                    onClick={() => {
-                      if (guessInput.trim()) {
-                        setGuessSent(true);
-                        onGuessWord(guessInput.trim());
-                      }
-                    }}
-                    disabled={!guessInput.trim()}
-                  >
-                    Guess
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-        )}
-
-      {/* Chat input */}
-      {phase === "start" && isAlive && (
-        <div className="chat-input-area">
-          {isHost && (
-            <button className="btn-small btn-warning" onClick={onStartVote}>
-              Start Vote
-            </button>
-          )}
-          {voteTimeLeft && voteTimeLeft > 0 && (
-            <div className="input-row">
-              <input
-                className="input"
-                value={input}
-                onChange={handleInputChange}
-                onKeyDown={(e) => e.key === "Enter" && handleSend()}
-                placeholder="Give a clue…"
-              />
-              <button
-                className="btn-primary"
-                onClick={handleSend}
-                disabled={!input.trim()}
-              >
-                Send
-              </button>
-            </div>
+      {caughtWhiteCanGuess && (
+        <div className="guess-zone">
+          {guessSent ? (
+            <p className="hint">Guess submitted — waiting for result…</p>
+          ) : (
+            <>
+              <p>You were caught! Guess the word to win:</p>
+              <div className="input-row">
+                <input
+                  className="input"
+                  value={guessInput}
+                  onChange={(event) =>
+                    setGuessInput(event.target.value)
+                  }
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === "Enter" &&
+                      guessInput.trim()
+                    ) {
+                      setGuessSent(true);
+                      onGuessWord(guessInput.trim());
+                    }
+                  }}
+                  placeholder="Your guess…"
+                  autoFocus
+                />
+                <button
+                  className="btn-primary"
+                  onClick={() => {
+                    if (guessInput.trim()) {
+                      setGuessSent(true);
+                      onGuessWord(guessInput.trim());
+                    }
+                  }}
+                  disabled={!guessInput.trim()}
+                >
+                  Guess
+                </button>
+              </div>
+            </>
           )}
         </div>
       )}
-    </div>
-  );
-}
 
-function BurningFuse({ durationSec = 60 }: { durationSec?: number }) {
-  return (
-    <div
-      className="fuse-wrap"
-      style={{ "--fuse-dur": `${durationSec}s` } as React.CSSProperties}
-    >
-      <div className="fuse-label">Round Timer</div>
-      <div className="fuse-track">
-        <div className="fuse-charred" />
-        <div className="fuse-ember">
-          <span
-            className="fuse-spark"
-            style={
-              {
-                "--sx": "-9px",
-                "--sy": "-16px",
-                "--sd": "0s",
-              } as React.CSSProperties
-            }
-          />
-          <span
-            className="fuse-spark"
-            style={
-              {
-                "--sx": "7px",
-                "--sy": "-19px",
-                "--sd": "0.18s",
-              } as React.CSSProperties
-            }
-          />
-          <span
-            className="fuse-spark"
-            style={
-              {
-                "--sx": "-2px",
-                "--sy": "-14px",
-                "--sd": "0.35s",
-              } as React.CSSProperties
-            }
-          />
-          <span
-            className="fuse-spark"
-            style={
-              {
-                "--sx": "11px",
-                "--sy": "-13px",
-                "--sd": "0.08s",
-              } as React.CSSProperties
-            }
-          />
+      {snapshot.phase === "writing" && isAlive && (
+        <div className="chat-input-area">
+          {isHost && (
+            <button
+              className="btn-small btn-warning"
+              onClick={onStartVote}
+              disabled={secondsLeft === 0}
+            >
+              Start Vote
+            </button>
+          )}
+          <div className="input-row">
+            <input
+              className="input"
+              value={input}
+              onChange={handleInputChange}
+              onKeyDown={(event) =>
+                event.key === "Enter" && handleSend()
+              }
+              placeholder="Give a clue…"
+            />
+            <button
+              className="btn-primary"
+              onClick={handleSend}
+              disabled={!input.trim() || secondsLeft === 0}
+            >
+              Send
+            </button>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }
@@ -400,20 +354,24 @@ function PlayerChip({
   player,
   isMe,
   phase,
-  voted,
+  votedFor,
   voterIsAlive,
   onVote,
 }: {
   player: Player;
   isMe: boolean;
-  phase: string;
-  voted: string | null;
+  phase: Snapshot["phase"];
+  votedFor: string | null;
   voterIsAlive: boolean;
   onVote: (id: string) => void;
 }) {
   const canVote =
-    phase === "vote" && !isMe && player.isAlive && !voted && voterIsAlive;
-  const isVoted = voted === player.id;
+    phase === "voting" &&
+    !isMe &&
+    player.isAlive &&
+    votedFor === null &&
+    voterIsAlive;
+  const isVoted = votedFor === player.id;
 
   return (
     <button
@@ -426,10 +384,14 @@ function PlayerChip({
         .filter(Boolean)
         .join(" ")}
       onClick={() => canVote && onVote(player.id)}
-      disabled={!canVote && phase === "vote"}
+      disabled={!canVote}
       title={canVote ? `Vote for ${player.username}` : player.username}
     >
-      <img src={player.avatarUrl} alt={player.username} className="avatar-xs" />
+      <Avatar
+        url={player.avatarUrl}
+        username={player.username}
+        className="avatar-xs"
+      />
       <span>{player.username}</span>
       {isVoted && <span className="vote-mark">✓</span>}
       {!player.isAlive && <span className="elim-mark">✕</span>}
@@ -441,28 +403,24 @@ function ChatBubble({
   message,
   isOwn,
 }: {
-  message: ChatMessage;
+  message: MatchState["clues"][number];
   isOwn: boolean;
 }) {
-  if (message.type === "system") {
-    return <div className="system-message">{message.content}</div>;
-  }
-
   return (
     <div className={`chat-bubble ${isOwn ? "own" : "other"}`}>
       {!isOwn && (
         <div className="bubble-meta">
-          <img
-            src={message.avatarUrl}
-            alt={message.username}
+          <Avatar
+            url={message.avatarUrl}
+            username={message.username}
             className="avatar-xs"
           />
           <span className="bubble-name">{message.username}</span>
         </div>
       )}
-      <div className="bubble-body">{message.content}</div>
+      <div className="bubble-body">{message.text}</div>
       <div className="bubble-time">
-        {new Date(message.timestamp).toLocaleTimeString([], {
+        {new Date(message.at).toLocaleTimeString([], {
           hour: "2-digit",
           minute: "2-digit",
         })}

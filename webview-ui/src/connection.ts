@@ -112,6 +112,7 @@ export class MrWhiteConnection {
   private retryIndex = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private syncTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
   constructor(
@@ -187,7 +188,16 @@ export class MrWhiteConnection {
   }
 
   sync(): boolean {
-    return this.send({ type: "sync" });
+    const socket = this.socket;
+    if (!socket || socket.readyState !== SOCKET_OPEN) return false;
+    const generation = this.connectionGeneration;
+    this.clearSyncTimer();
+    socket.send(JSON.stringify({ type: "sync" }));
+    this.syncTimer = this.environment.setTimer(() => {
+      this.syncTimer = null;
+      if (this.isCurrentSocket(generation, socket)) socket.close();
+    }, HANDSHAKE_TIMEOUT_MS);
+    return true;
   }
 
   leaveRoom(): void {
@@ -304,6 +314,7 @@ export class MrWhiteConnection {
         authenticated = true;
         this.retryIndex = 0;
         this.clearHandshakeTimer();
+        this.clearSyncTimer();
         this.callbacks.onStatus?.("connected");
       } else if (message.type === "error" && !authenticated) {
         this.callbacks.onError?.(message.code);
@@ -416,12 +427,20 @@ export class MrWhiteConnection {
       this.retryTimer = null;
     }
     this.clearHandshakeTimer();
+    this.clearSyncTimer();
   }
 
   private clearHandshakeTimer(): void {
     if (this.handshakeTimer) {
       this.environment.clearTimer(this.handshakeTimer);
       this.handshakeTimer = null;
+    }
+  }
+
+  private clearSyncTimer(): void {
+    if (this.syncTimer) {
+      this.environment.clearTimer(this.syncTimer);
+      this.syncTimer = null;
     }
   }
 
