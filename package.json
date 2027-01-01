@@ -3,7 +3,7 @@
   "displayName": "Mr. White",
   "description": "A social deduction game as a VS Code Extension — find Mr. White before it's too late",
   "publisher": "guypirate",
-  "version": "0.0.11",
+  "version": "0.1.0",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -36,16 +36,6 @@
         }
       ]
     },
-    "configuration": {
-      "title": "Mr. White",
-      "properties": {
-        "mrWhite.serverUrl": {
-          "type": "string",
-          "default": "wss://vsmrwhite-server.up.railway.app",
-          "description": "WebSocket server URL for the Mr. White game server"
-        }
-      }
-    },
     "commands": [
       {
         "command": "mr-white.login",
@@ -61,7 +51,7 @@
     "build:all": "npm run build:extension && npm run build:webview",
     "watch": "webpack --watch --config webpack.config.js",
     "watch:webview": "webpack --watch --config webpack.webview.js",
-    "lint": "eslint src webview-ui/src"
+    "lint": "eslint --ext .ts,.tsx src webview-ui/src shared"
   },
   "devDependencies": {
     "@types/node": "20.x",
@@ -71,6 +61,7 @@
     "@typescript-eslint/eslint-plugin": "^7.0.0",
     "@typescript-eslint/parser": "^7.0.0",
     "css-loader": "^6.10.0",
+    "eslint": "8.57.1",
     "style-loader": "^3.3.4",
     "ts-loader": "^9.5.1",
     "typescript": "^5.4.5",

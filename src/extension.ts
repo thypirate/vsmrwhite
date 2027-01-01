@@ -5,7 +5,9 @@ export function activate(context: vscode.ExtensionContext) {
   const provider = new GamePanelProvider(context.extensionUri, context);
 
   context.subscriptions.push(
-    vscode.window.registerWebviewViewProvider('mr-white.gameView', provider)
+    vscode.window.registerWebviewViewProvider('mr-white.gameView', provider, {
+      webviewOptions: { retainContextWhenHidden: true },
+    })
   );
 
   context.subscriptions.push(

@@ -34,6 +34,20 @@ body {
   font-size: 12px;
 }
 
+.connection-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--vscode-widget-border, #3c3c3c);
+  border-radius: 4px;
+  background: var(--vscode-editor-background, #252526);
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
 .hint {
   color: var(--vscode-descriptionForeground);
   font-size: 12px;
@@ -279,6 +293,16 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
   text-align: center;
   flex-shrink: 0;
 }
+.countdown {
+  padding: 6px 12px;
+  background: #0d0d0d;
+  border-bottom: 1px solid #1e1e1e;
+  color: var(--vscode-editorWarning-foreground, #cca700);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  font-size: 12px;
+  flex-shrink: 0;
+}
 .vote-phase { background: #2a2d1e; color: #cca700; }
 .result-phase.caught { background: #1a2d1a; color: #89d185; }
 .result-phase.wrong { background: #2d1a1a; color: #f48771; }
@@ -312,6 +336,10 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
 .player-chip.voteable:hover { background: var(--vscode-list-hoverBackground); }
 .player-chip.voted { border-color: #89d185; background: #1a2d1a; }
 .player-chip.eliminated { opacity: 0.4; text-decoration: line-through; }
+.player-chip:disabled:not(.eliminated) {
+  opacity: 1;
+  cursor: default;
+}
 .vote-mark { color: #89d185; font-size: 11px; }
 .elim-mark { color: #f48771; font-size: 11px; }
 
@@ -543,6 +571,11 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
 
 /* ─── Leaderboard ────────────────────────────────────── */
 .leaderboard { display: flex; flex-direction: column; gap: 8px; }
+.leaderboard-empty {
+  align-items: center;
+  padding: 10px;
+  color: var(--vscode-descriptionForeground);
+}
 
 .leaderboard-title {
   font-size: 13px;

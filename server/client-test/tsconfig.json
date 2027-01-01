@@ -1,0 +1,16 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "types": ["node", "vitest/globals"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "rootDir": "../.."
+  },
+  "include": [
+    "./**/*.ts",
+    "../../src/**/*.ts",
+    "../../webview-ui/src/**/*.ts",
+    "../../shared/**/*.ts"
+  ],
+  "exclude": ["../node_modules"]
+}

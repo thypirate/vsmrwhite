@@ -1,0 +1,23 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "mr-white-local",
+  "main": "src/local.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": false
+  },
+  "dev": {
+    "ip": "127.0.0.1",
+    "port": 8788
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ROOM", "class_name": "Room" },
+      { "name": "SCOREBOARD", "class_name": "Scoreboard" }
+    ]
+  },
+  "exports": {
+    "Room": { "type": "durable-object", "storage": "sqlite" },
+    "Scoreboard": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

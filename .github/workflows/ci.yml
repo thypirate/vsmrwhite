@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+      - name: Install extension packages
+        run: npm ci
+      - name: Install server packages
+        run: npm ci
+        working-directory: server
+      - name: Lint
+        run: npm run lint
+      - name: Type-check extension
+        run: npx tsc --noEmit
+      - name: Type-check webview
+        run: npx tsc --noEmit -p webview-ui
+      - name: Build extension and webview
+        run: npm run build:all
+      - name: Generate Worker types
+        run: npx wrangler types
+        working-directory: server
+      - name: Type-check server
+        run: npx tsc --noEmit
+        working-directory: server
+      - name: Type-check server tests
+        run: npx tsc --noEmit -p test
+        working-directory: server
+      - name: Type-check client tests
+        run: npx tsc --noEmit -p client-test
+        working-directory: server
+      - name: Test server
+        run: npm test
+        working-directory: server
+      - name: Test client
+        run: npm run test:client
+        working-directory: server
