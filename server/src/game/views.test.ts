@@ -175,6 +175,25 @@ const ENGINE_RESULT_WHITE: VoteResolution = {
   ballots: RESULT_WHITE.ballots.map((b, i) => ({ ...b, at: NOW - 4_000 + i * 500 })),
 };
 
+const RESULT_ESCAPE_B: VoteResultView = {
+  round: 1,
+  eliminatedId: BOB_ID,
+  captured: false,
+  ballots: [
+    { voterId: HOST_ID, targetId: BOB_ID },
+    { voterId: BOB_ID, targetId: WHITE },
+    { voterId: WHITE, targetId: BOB_ID },
+  ],
+};
+
+const ENGINE_RESULT_ESCAPE_B: VoteResolution = {
+  ...RESULT_ESCAPE_B,
+  reason: "majority",
+  candidates: [BOB_ID],
+  at: NOW - 1_000,
+  ballots: RESULT_ESCAPE_B.ballots.map((b, i) => ({ ...b, at: NOW - 4_000 + i * 500 })),
+};
+
 function currentPhase(state: GameState): SnapshotPhase {
   if (state.status === "waiting") return "waiting";
   if (state.status === "finished") return "finished";
@@ -791,6 +810,28 @@ describe("event serializers", () => {
 describe("final reveal", () => {
   const finished = FIXTURES.find((f) => f.name.startsWith("finished"))!;
 
+  function escapeState(): GameState {
+    return baseState({
+      status: "finished",
+      phase: null,
+      round: 1,
+      deadline: null,
+      word: WORD,
+      whiteId: WHITE,
+      clues: [CLUE_1, CLUE_2],
+      lastResult: ENGINE_RESULT_ESCAPE_B,
+      winner: "mr_white",
+      endedAt: NOW,
+      scoreRetryAt: NOW,
+      seats: [
+        makeSeats()[0],
+        { ...makeSeats()[1], alive: false },
+        makeSeats()[2],
+        makeSeats()[3],
+      ],
+    });
+  }
+
   it("builds the exact game_end frame once for the terminal transition", () => {
     const end = buildGameEnd(finished.state);
     expect(end).toEqual({
@@ -801,6 +842,7 @@ describe("final reveal", () => {
       whiteId: WHITE,
       round: 1,
       at: NOW,
+      lastResult: RESULT_WHITE,
     });
     // A second build is the same pure value; the room sends it once.
     expect(buildGameEnd(finished.state)).toEqual(end);
@@ -825,11 +867,28 @@ describe("final reveal", () => {
     expect(() => buildGameEnd(writing.state)).toThrow();
   });
 
-  it("serializes a White escape ending too", () => {
-    const escape: GameState = {
-      ...JSON.parse(JSON.stringify(finished.state)),
+  it("includes the resolved escape vote in game_end and the finished snapshot", () => {
+    const escape = escapeState();
+    expect(buildGameEnd(escape)).toEqual({
+      type: "game_end",
+      matchId: MATCH,
       winner: "mr_white",
-    };
-    expect(buildGameEnd(escape).winner).toBe("mr_white");
+      word: WORD,
+      whiteId: WHITE,
+      round: 1,
+      at: NOW,
+      lastResult: RESULT_ESCAPE_B,
+    });
+    for (const seat of escape.seats) {
+      const snapshot = snapshotFor(
+        escape,
+        { seatId: seat.id, connectionId: seat.connectionId! },
+        NOW,
+      )!;
+      expect(snapshot.lastResult).toEqual(RESULT_ESCAPE_B);
+      expect(snapshot.lastResult?.eliminatedId).toBe(BOB_ID);
+      expect(snapshot.lastResult?.captured).toBe(false);
+      expect(snapshot.lastResult?.ballots).toHaveLength(3);
+    }
   });
 });

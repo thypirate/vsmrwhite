@@ -144,9 +144,12 @@ export function buildGameEnd(state: GameState, at?: number): GameEndMessage {
     state.status !== "finished" ||
     state.winner === null ||
     state.word === null ||
-    state.whiteId === null
+    state.whiteId === null ||
+    state.lastResult === null
   ) {
-    throw new Error("game_end requires a finished match with word and White");
+    throw new Error(
+      "game_end requires a finished match with word, White and a resolved vote",
+    );
   }
   return {
     type: "game_end",
@@ -156,6 +159,7 @@ export function buildGameEnd(state: GameState, at?: number): GameEndMessage {
     whiteId: state.whiteId,
     round: state.round,
     at: at ?? state.endedAt ?? 0,
+    lastResult: toVoteResultView(state.lastResult),
   };
 }
 

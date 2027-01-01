@@ -271,6 +271,8 @@ export interface GameEndMessage {
   whiteId: string;
   round: number;
   at: number;
+  /** The resolved vote, in the same shape as Snapshot.lastResult. */
+  lastResult: VoteResultView;
 }
 
 export interface ChatMessageEvent {
