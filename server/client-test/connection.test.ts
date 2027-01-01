@@ -146,6 +146,7 @@ describe("HTTP transport", () => {
     expect(init.redirect).toBe("error");
     expect(init.credentials).toBe("omit");
     expect(init.headers).toEqual({ Authorization: `Bearer ${marker}` });
+    expect(h.sockets).toHaveLength(0);
   });
 
   it("sanitizes failed and redirected HTTP calls", async () => {

@@ -1,6 +1,26 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import type {
+  GameEndMessage,
+  Language,
+  ServerMessage,
+  Snapshot,
+} from "../../shared/protocol";
+import { MrWhiteConnection } from "./connection";
+import { errorCopy, normalizeRoomCode, snapshotToRoom } from "./lobby";
 import { vscode } from "./vscode";
-import { User, Room, GameState, AppView, LeaderboardEntry } from "./types";
+import {
+  type AppView,
+  type ChatMessage,
+  type GameState,
+  type LeaderboardEntry,
+  type User,
+} from "./types";
 import Login from "./components/Login";
 import Lobby from "./components/Lobby";
 import GameRoom from "./components/GameRoom";
@@ -8,11 +28,23 @@ import "./styles.css";
 
 declare global {
   interface Window {
-    __SERVER_URL__: string;
+    __MRWHITE_CONFIG__: {
+      httpOrigin: string;
+      wsOrigin: string;
+    };
   }
 }
 
-type ConnectionStatus = "disconnected" | "connecting" | "connected" | "error";
+type ConnectionStatus =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "error";
+
+interface TypingUser {
+  id: string;
+  username: string;
+}
 
 const DEFAULT_GAME_STATE: GameState = {
   phase: "start",
@@ -32,245 +64,318 @@ const DEFAULT_GAME_STATE: GameState = {
 export default function App() {
   const [view, setView] = useState<AppView>("loading");
   const [user, setUser] = useState<User | null>(null);
-  const [room, setRoom] = useState<Room | null>(null);
-  const [gameState, setGameState] = useState<GameState>(DEFAULT_GAME_STATE);
-  const [status, setStatus] = useState<ConnectionStatus>("disconnected");
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [gameEnd, setGameEnd] = useState<GameEndMessage | null>(null);
+  const [extraClues, setExtraClues] = useState<ChatMessage[]>([]);
+  const [typingUsers, setTypingUsers] = useState<TypingUser[]>([]);
+  const [status, setStatus] =
+    useState<ConnectionStatus>("disconnected");
   const [error, setError] = useState<string | null>(null);
-  const [language, setLanguage] = useState<"pt" | "en">("pt");
-  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [language, setLanguage] = useState<Language>("pt");
+  const [leaderboard, setLeaderboard] =
+    useState<LeaderboardEntry[] | null>([]);
 
-  const wsRef = useRef<WebSocket | null>(null);
+  const connectionRef = useRef<MrWhiteConnection | null>(null);
   const tokenRef = useRef<string | null>(null);
-  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const authTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Always-current view for use inside stale closures (ws callbacks)
-  const viewRef = useRef<AppView>("loading");
-  const send = useRef((msg: object) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify(msg));
-    }
-  });
+  const snapshotRef = useRef<Snapshot | null>(null);
 
-  useEffect(() => {
-    viewRef.current = view;
-  }, [view]);
-
-  const clearAuthTimeout = () => {
-    if (authTimeoutRef.current) {
-      clearTimeout(authTimeoutRef.current);
-      authTimeoutRef.current = null;
-    }
-  };
-
-  const connect = useRef((token: string) => {
-    if (reconnectTimer.current) {
-      clearTimeout(reconnectTimer.current);
-      reconnectTimer.current = null;
-    }
-    clearAuthTimeout();
-
-    if (wsRef.current && wsRef.current.readyState !== WebSocket.CLOSED) {
-      wsRef.current.close();
-    }
-
-    setStatus("connecting");
-    const url = window.__SERVER_URL__ || "ws://localhost:3001";
-    const ws = new WebSocket(url);
-    wsRef.current = ws;
-
-    // If auth_success/auth_error doesn't arrive in 10s, bail to login
-    authTimeoutRef.current = setTimeout(() => {
-      if (wsRef.current === ws) {
-        ws.close();
-        setStatus("error");
-        setError("Connection timed out");
-        setView("login");
-        tokenRef.current = null;
-      }
-    }, 10_000);
-
-    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token }));
-
-    ws.onmessage = (event) => {
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(event.data as string);
-      } catch {
-        return;
-      }
-
-      switch (msg.type) {
-        case "auth_success":
-          clearAuthTimeout();
-          setUser(msg.user as User);
-          setStatus("connected");
-          setView("lobby");
-          setError(null);
-          break;
-
-        case "auth_error":
-          clearAuthTimeout();
-          setStatus("error");
-          setError(msg.message as string);
-          setView("login");
-          tokenRef.current = null;
-          break;
-
-        case "room_joined":
-        case "room_updated":
-          setRoom(msg.room as Room);
-          setView((v) => (v === "game" ? "game" : "lobby"));
-          break;
-
-        case "game_started":
-          setGameState({
-            ...DEFAULT_GAME_STATE,
-            phase: "start",
-            round: msg.round as number,
-            word: msg.word as string | null,
-            isMrWhite: msg.isMrWhite as boolean,
-            timerDuration: (msg.timerDuration as number) ?? 40,
-          });
-          setView("game");
-          break;
-
-        case "chat_message":
-          setGameState((prev) => ({
-            ...prev,
-            messages: [
-              ...prev.messages,
-              msg.message as GameState["messages"][0],
-            ],
-          }));
-          break;
-
-        case "typing":
-          setGameState((prev) => {
-            if (prev.typingUsers.find((u) => u.id === msg.userId)) return prev;
-            return {
-              ...prev,
-              typingUsers: [
-                ...prev.typingUsers,
-                { id: msg.userId as string, username: msg.username as string },
-              ],
-            };
-          });
-          break;
-
-        case "stop_typing":
-          setGameState((prev) => ({
-            ...prev,
-            typingUsers: prev.typingUsers.filter((u) => u.id !== msg.userId),
-          }));
-          break;
-
-        case "vote_phase":
-          setGameState((prev) => ({
-            ...prev,
-            phase: "vote",
-            timerDuration: (msg.timerDuration as number) ?? 60,
-          }));
-          break;
-
-        case "vote_result":
-          setGameState((prev) => ({
-            ...prev,
-            phase: "result",
-            eliminatedPlayer:
-              msg.eliminatedPlayer as GameState["eliminatedPlayer"],
-            isMrWhiteRevealed: msg.isMrWhite as boolean,
-            votes: msg.votes as Record<string, string>,
-          }));
-          setRoom(msg.room as Room);
-          break;
-
-        case "game_end":
-          setGameState((prev) => ({
-            ...prev,
-            phase: "result",
-            winner: msg.winner as "civilians" | "mr_white",
-            revealedWord: msg.word as string,
-          }));
-          break;
-
-        case "leaderboard_data":
-          setLeaderboard(msg.leaderboard as LeaderboardEntry[]);
-          break;
-
-        case "error":
-          setError(msg.message as string);
-          break;
-      }
-    };
-
-    ws.onerror = () => {
-      clearAuthTimeout();
-      setStatus("error");
-      setError("Cannot reach the game server. Make sure it is running.");
-      // Always go back to login so the user isn't stuck on a spinner
-      setView("login");
-      tokenRef.current = null; // stop reconnect loop
-    };
-
-    ws.onclose = () => {
-      clearAuthTimeout();
-      setStatus("disconnected");
-      // Only auto-reconnect when the user is actively in a room/game, not on
-      // the login or loading screen (uses viewRef to avoid stale closure)
-      const currentView = viewRef.current;
-      if (
-        tokenRef.current &&
-        currentView !== "login" &&
-        currentView !== "loading"
-      ) {
-        reconnectTimer.current = setTimeout(() => {
-          if (tokenRef.current) connect.current(tokenRef.current);
-        }, 3000);
-      }
-    };
-  });
-
-  // Listen for the GitHub token sent by the VS Code extension
-  useEffect(() => {
-    const handler = (event: MessageEvent) => {
-      const msg = event.data as Record<string, unknown>;
-      if (msg.type === "github_token") {
-        tokenRef.current = msg.token as string;
-        connect.current(msg.token as string);
-      }
-      if (msg.type === "logged_out") {
-        tokenRef.current = null;
-        setView("login");
-        setUser(null);
-        setRoom(null);
-      }
-    };
-    window.addEventListener("message", handler);
-    return () => window.removeEventListener("message", handler);
-  }, [connect]);
-
-  // Fetch leaderboard each time we enter the lobby
-  useEffect(() => {
-    if (view === "lobby") send.current({ type: "get_leaderboard" });
-  }, [view, send]);
-
-  // Fall back to login if no token arrives within 2s
-  useEffect(() => {
-    const t = setTimeout(
-      () => setView((v) => (v === "loading" ? "login" : v)),
-      2000,
-    );
-    return () => clearTimeout(t);
+  const clearRoom = useCallback(() => {
+    snapshotRef.current = null;
+    setSnapshot(null);
+    setGameEnd(null);
+    setExtraClues([]);
+    setTypingUsers([]);
   }, []);
 
-  // Cleanup on unmount
-  useEffect(
-    () => () => {
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
-      clearAuthTimeout();
+  const clearSession = useCallback(() => {
+    tokenRef.current = null;
+    setUser(null);
+    setLeaderboard([]);
+    clearRoom();
+    setView("login");
+    setStatus("disconnected");
+  }, [clearRoom]);
+
+  const applyServerMessage = useCallback(
+    (message: ServerMessage) => {
+      switch (message.type) {
+        case "snapshot": {
+          const previous = snapshotRef.current;
+          if (!previous || previous.matchId !== message.matchId) {
+            setGameEnd(null);
+            setExtraClues([]);
+          }
+          snapshotRef.current = message;
+          setSnapshot(message);
+          setTypingUsers([]);
+          setBusy(false);
+          setError(null);
+          setView(
+            message.status === "waiting" ? "lobby" : "game",
+          );
+          break;
+        }
+        case "game_end":
+          if (
+            snapshotRef.current &&
+            snapshotRef.current.matchId === message.matchId
+          ) {
+            setGameEnd(message);
+          }
+          break;
+        case "chat_message":
+          setExtraClues((current) =>
+            current.some((clue) => clue.id === message.message.id)
+              ? current
+              : [
+                  ...current,
+                  {
+                    id: message.message.id,
+                    userId: message.message.playerId,
+                    username: message.message.username,
+                    avatarUrl: message.message.avatarUrl,
+                    content: message.message.text,
+                    timestamp: new Date(message.message.at).toISOString(),
+                    type: "message",
+                  },
+                ],
+          );
+          break;
+        case "typing":
+          setTypingUsers((current) =>
+            current.some((player) => player.id === message.userId)
+              ? current
+              : [
+                  ...current,
+                  { id: message.userId, username: message.username },
+                ],
+          );
+          break;
+        case "stop_typing":
+          setTypingUsers((current) =>
+            current.filter((player) => player.id !== message.userId),
+          );
+          break;
+        case "error":
+          setError(errorCopy(message.code));
+          break;
+      }
     },
     [],
   );
+
+  useEffect(() => {
+    const connection = new MrWhiteConnection(
+      window.__MRWHITE_CONFIG__,
+      {
+        onMessage: applyServerMessage,
+        onStatus: setStatus,
+        onError: (code) => {
+          setBusy(false);
+          setError(errorCopy(code));
+        },
+        onRoomExit: (reason) => {
+          setBusy(false);
+          if (
+            reason === "leave" ||
+            reason === "logout" ||
+            reason === "denied" ||
+            reason === "gone" ||
+            reason === "flooded" ||
+            reason === "replaced" ||
+            reason === "exhausted"
+          ) {
+            clearRoom();
+            if (reason !== "logout") {
+              setView(tokenRef.current ? "lobby" : "login");
+            }
+            if (reason === "replaced") {
+              setError(
+                "This seat is open in another window. Join again to take it back.",
+              );
+            }
+          }
+        },
+        onTokenCleared: () => clearSession(),
+      },
+    );
+    connectionRef.current = connection;
+
+    const handleMessage = async (event: MessageEvent) => {
+      const message = event.data as Record<string, unknown>;
+      if (
+        message.type === "github_token" &&
+        typeof message.token === "string"
+      ) {
+        tokenRef.current = message.token;
+        setStatus("connecting");
+        setError(null);
+        const session = await connection.login(message.token);
+        if (!session || tokenRef.current !== message.token) return;
+        setUser(session.user);
+        setLeaderboard(session.leaderboard);
+        clearRoom();
+        setView("lobby");
+        setStatus("disconnected");
+        return;
+      }
+      if (message.type === "logged_out") {
+        clearSession();
+        return;
+      }
+      if (message.type === "server_not_configured") {
+        setView("login");
+        setStatus("disconnected");
+        setError("The game server is not configured for this build.");
+      }
+    };
+
+    window.addEventListener("message", handleMessage);
+    vscode.postMessage({ type: "ready" });
+
+    const fallback = setTimeout(
+      () => setView((current) => (current === "loading" ? "login" : current)),
+      2_000,
+    );
+
+    return () => {
+      clearTimeout(fallback);
+      window.removeEventListener("message", handleMessage);
+      connection.dispose();
+      connectionRef.current = null;
+    };
+  }, [applyServerMessage, clearRoom, clearSession]);
+
+  const refreshSession = useCallback(async () => {
+    const token = tokenRef.current;
+    if (!token || !connectionRef.current) return;
+    setBusy(true);
+    const session = await connectionRef.current.login(token);
+    setBusy(false);
+    if (!session || tokenRef.current !== token) return;
+    setUser(session.user);
+    setLeaderboard(session.leaderboard);
+    setError(
+      session.leaderboard === null
+        ? errorCopy("leaderboard_failed")
+        : null,
+    );
+  }, []);
+
+  const room = useMemo(
+    () => (snapshot ? snapshotToRoom(snapshot) : null),
+    [snapshot],
+  );
+
+  const gameState = useMemo<GameState>(() => {
+    if (!snapshot || !room) return DEFAULT_GAME_STATE;
+    const eliminated = snapshot.lastResult
+      ? room.players.find(
+          (player) =>
+            player.id === snapshot.lastResult?.eliminatedId,
+        ) ?? null
+      : null;
+    const snapshotMessages: ChatMessage[] = snapshot.clues.map((clue) => ({
+      id: clue.id,
+      userId: clue.playerId,
+      username: clue.username,
+      avatarUrl: clue.avatarUrl,
+      content: clue.text,
+      timestamp: new Date(clue.at).toISOString(),
+      type: "message",
+    }));
+    const messages = [
+      ...new Map(
+        [...snapshotMessages, ...extraClues].map((clue) => [
+          clue.id,
+          clue,
+        ]),
+      ).values(),
+    ];
+    const phase =
+      snapshot.phase === "voting"
+        ? "vote"
+        : snapshot.phase === "writing"
+          ? "start"
+          : "result";
+    const winner = gameEnd?.winner ?? snapshot.winner;
+    return {
+      phase,
+      round: snapshot.round,
+      word: snapshot.word,
+      isMrWhite: snapshot.myRole === "mr_white",
+      messages,
+      typingUsers,
+      votes: snapshot.lastResult
+        ? Object.fromEntries(
+            snapshot.lastResult.ballots.map((ballot) => [
+              ballot.voterId,
+              ballot.targetId,
+            ]),
+          )
+        : {},
+      eliminatedPlayer: eliminated,
+      isMrWhiteRevealed:
+        snapshot.lastResult?.captured ?? snapshot.whiteId !== null,
+      winner,
+      revealedWord: winner
+        ? (gameEnd?.word ?? snapshot.word)
+        : null,
+      timerDuration:
+        snapshot.deadline === null
+          ? 0
+          : Math.max(
+              0,
+              Math.ceil(
+                (snapshot.deadline - snapshot.serverTime) / 1_000,
+              ),
+            ),
+    };
+  }, [extraClues, gameEnd, room, snapshot, typingUsers]);
+
+  const sendStamped = useCallback(
+    (
+      action:
+        | "start_game"
+        | "typing_start"
+        | "typing_stop"
+        | "start_vote",
+    ) => {
+      const current = snapshotRef.current;
+      if (!current) return false;
+      return connectionRef.current?.send({
+        type: action,
+        matchId: current.matchId,
+        round: current.round,
+        phase: current.phase,
+      }) ?? false;
+    },
+    [],
+  );
+
+  const createRoom = useCallback(async () => {
+    if (!connectionRef.current) return;
+    setBusy(true);
+    setError(null);
+    const code = await connectionRef.current.createRoom(language);
+    if (code) {
+      connectionRef.current.connectRoom(code);
+    } else {
+      setBusy(false);
+    }
+  }, [language]);
+
+  const joinRoom = useCallback((value: string) => {
+    const code = normalizeRoomCode(value);
+    if (!code || !connectionRef.current) {
+      setError("Enter a complete six-character room code.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    connectionRef.current.connectRoom(code);
+  }, []);
 
   if (view === "loading") {
     return (
@@ -291,55 +396,79 @@ export default function App() {
     );
   }
 
-  if (view === "lobby") {
+  if (view === "lobby" && user) {
     return (
       <Lobby
-        user={user!}
+        user={user}
         room={room}
         leaderboard={leaderboard}
-        onCreateRoom={() =>
-          send.current({ type: "create_room", lang: language })
-        }
-        onJoinRoom={(code) =>
-          send.current({ type: "join_room", roomCode: code })
-        }
-        onLeaveRoom={() => {
-          send.current({ type: "leave_room" });
-          setRoom(null);
-        }}
-        onStartGame={() => send.current({ type: "start_game" })}
-        onLogout={() => {
-          wsRef.current?.close();
-          tokenRef.current = null;
-          vscode.postMessage({ type: "logout" });
-          setView("login");
-          setUser(null);
-          setRoom(null);
-        }}
+        busy={busy}
         error={error}
         language={language}
-        onLanguageChange={(lang) => setLanguage(lang)}
+        onCreateRoom={createRoom}
+        onJoinRoom={joinRoom}
+        onLeaveRoom={() => {
+          connectionRef.current?.leaveRoom();
+          clearRoom();
+          setView("lobby");
+          void refreshSession();
+        }}
+        onStartGame={() => {
+          sendStamped("start_game");
+        }}
+        onLogout={() => {
+          connectionRef.current?.logout();
+          clearSession();
+          vscode.postMessage({ type: "logout" });
+        }}
+        onRefreshLeaderboard={refreshSession}
+        onLanguageChange={setLanguage}
       />
     );
   }
 
-  if (view === "game") {
+  if (view === "game" && user && room && snapshot) {
     return (
       <GameRoom
-        user={user!}
-        room={room!}
+        user={user}
+        room={room}
         gameState={gameState}
-        setGameState={setGameState}
-        onSendMessage={(msg) => send.current({ type: "chat", message: msg })}
-        onTypingStart={() => send.current({ type: "typing_start" })}
-        onTypingStop={() => send.current({ type: "typing_stop" })}
-        onVote={(targetId) => send.current({ type: "vote", targetId })}
-        onGuessWord={(word) => send.current({ type: "guess_word", word })}
-        onStartVote={() => send.current({ type: "start_vote" })}
+        setGameState={() => undefined}
+        onSendMessage={(message) =>
+          connectionRef.current?.send({
+            type: "chat",
+            matchId: snapshot.matchId,
+            round: snapshot.round,
+            phase: snapshot.phase,
+            message,
+          })
+        }
+        onTypingStart={() => sendStamped("typing_start")}
+        onTypingStop={() => sendStamped("typing_stop")}
+        onVote={(targetId) =>
+          connectionRef.current?.send({
+            type: "vote",
+            matchId: snapshot.matchId,
+            round: snapshot.round,
+            phase: snapshot.phase,
+            targetId,
+          })
+        }
+        onGuessWord={(word) =>
+          connectionRef.current?.send({
+            type: "guess_word",
+            matchId: snapshot.matchId,
+            round: snapshot.round,
+            phase: snapshot.phase,
+            word,
+          })
+        }
+        onStartVote={() => sendStamped("start_vote")}
         onBackToLobby={() => {
-          send.current({ type: "leave_room" });
-          setRoom(null);
+          connectionRef.current?.leaveRoom();
+          clearRoom();
           setView("lobby");
+          void refreshSession();
         }}
       />
     );

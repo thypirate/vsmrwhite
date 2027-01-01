@@ -35,6 +35,13 @@ export class GamePanelProvider implements vscode.WebviewViewProvider {
 
     webviewView.webview.onDidReceiveMessage(async (message) => {
       switch (message.type) {
+        case "ready":
+          this._loginGeneration += 1;
+          await this._restoreSession(
+            webviewView.webview,
+            this._loginGeneration,
+          );
+          break;
         case "request_login":
           await this.requestLogin();
           break;
@@ -44,10 +51,6 @@ export class GamePanelProvider implements vscode.WebviewViewProvider {
           break;
       }
     });
-    void this._restoreSession(
-      webviewView.webview,
-      this._loginGeneration,
-    );
   }
 
   public async requestLogin() {
@@ -79,7 +82,14 @@ export class GamePanelProvider implements vscode.WebviewViewProvider {
         );
       }
     } catch {
-      await vscode.window.showErrorMessage("Mr. White: GitHub login failed.");
+      if (
+        generation === this._loginGeneration &&
+        this._view?.webview
+      ) {
+        await vscode.window.showErrorMessage(
+          "Mr. White: GitHub login failed.",
+        );
+      }
     }
   }
 

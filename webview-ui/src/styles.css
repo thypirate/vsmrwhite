@@ -543,6 +543,11 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
 
 /* ─── Leaderboard ────────────────────────────────────── */
 .leaderboard { display: flex; flex-direction: column; gap: 8px; }
+.leaderboard-empty {
+  align-items: center;
+  padding: 10px;
+  color: var(--vscode-descriptionForeground);
+}
 
 .leaderboard-title {
   font-size: 13px;

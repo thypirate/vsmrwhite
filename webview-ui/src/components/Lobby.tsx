@@ -1,11 +1,14 @@
 import React, { useState } from "react";
 import { User, Room, LeaderboardEntry } from "../types";
+import { normalizeRoomCode } from "../lobby";
+import Avatar from "./Avatar";
 
 interface LobbyProps {
   user: User;
   room: Room | null;
-  leaderboard: LeaderboardEntry[];
+  leaderboard: LeaderboardEntry[] | null;
   error: string | null;
+  busy: boolean;
   language: "pt" | "en";
   onCreateRoom: () => void;
   onJoinRoom: (code: string) => void;
@@ -13,6 +16,7 @@ interface LobbyProps {
   onStartGame: () => void;
   onLogout: () => void;
   onLanguageChange: (lang: "pt" | "en") => void;
+  onRefreshLeaderboard: () => void;
 }
 
 export default function Lobby({
@@ -20,6 +24,7 @@ export default function Lobby({
   room,
   leaderboard,
   error,
+  busy,
   language,
   onCreateRoom,
   onJoinRoom,
@@ -27,19 +32,22 @@ export default function Lobby({
   onStartGame,
   onLogout,
   onLanguageChange,
+  onRefreshLeaderboard,
 }: LobbyProps) {
   const [joinCode, setJoinCode] = useState("");
   const isHost = room?.hostId === user.id;
   const canStart = !!room && room.players.length >= 3 && isHost;
-
-  // update player join lobby
-  React.useEffect(() => {}, [room]);
+  const validJoinCode = normalizeRoomCode(joinCode);
 
   return (
     <div className="lobby-container">
       <header className="lobby-header">
         <div className="user-chip">
-          <img src={user.avatarUrl} alt={user.username} className="avatar-sm" />
+          <Avatar
+            url={user.avatarUrl}
+            username={user.username}
+            className="avatar-sm"
+          />
           <span>{user.username}</span>
         </div>
         <button
@@ -59,7 +67,11 @@ export default function Lobby({
         <>
           <div className="lobby-actions">
             <h2>Play Mr. White</h2>
-            <button className="btn-primary full-width" onClick={onCreateRoom}>
+            <button
+              className="btn-primary full-width"
+              onClick={onCreateRoom}
+              disabled={busy}
+            >
               Create Room
             </button>
             <div className="divider">
@@ -72,26 +84,37 @@ export default function Lobby({
                 placeholder="Room code"
                 value={joinCode}
                 onChange={(e) =>
-                  setJoinCode(e.target.value.toUpperCase().slice(0, 12))
+                  setJoinCode(e.target.value.toUpperCase().slice(0, 6))
                 }
                 onKeyDown={(e) =>
                   e.key === "Enter" &&
-                  joinCode.length >= 4 &&
-                  onJoinRoom(joinCode)
+                  validJoinCode &&
+                  onJoinRoom(validJoinCode)
                 }
-                maxLength={12}
+                maxLength={6}
               />
               <button
                 className="btn-secondary"
-                onClick={() => onJoinRoom(joinCode)}
-                disabled={joinCode.length < 4}
+                onClick={() => validJoinCode && onJoinRoom(validJoinCode)}
+                disabled={!validJoinCode || busy}
               >
                 Join
               </button>
             </div>
           </div>
 
-          {leaderboard.length > 0 && (
+          {leaderboard === null ? (
+            <div className="leaderboard leaderboard-empty">
+              <p>Scores could not load.</p>
+              <button
+                className="btn-secondary"
+                onClick={onRefreshLeaderboard}
+                disabled={busy}
+              >
+                Retry
+              </button>
+            </div>
+          ) : leaderboard.length > 0 ? (
             <div className="leaderboard">
               <h3 className="leaderboard-title">Top 10</h3>
               <table className="leaderboard-table">
@@ -108,7 +131,11 @@ export default function Lobby({
                     <tr key={entry.githubId} className={entry.githubId === user.githubId ? "leaderboard-me" : ""}>
                       <td className="leaderboard-rank">{i + 1}</td>
                       <td className="leaderboard-player">
-                        <img src={entry.avatarUrl} alt={entry.username} className="avatar-xs" />
+                        <Avatar
+                          url={entry.avatarUrl}
+                          username={entry.username}
+                          className="avatar-xs"
+                        />
                         <span>{entry.username}</span>
                       </td>
                       <td>{entry.totalWins}</td>
@@ -118,7 +145,7 @@ export default function Lobby({
                 </tbody>
               </table>
             </div>
-          )}
+          ) : null}
         </>
       ) : (
         <div className="room-view">
@@ -135,9 +162,9 @@ export default function Lobby({
           <ul className="player-list">
             {room.players.map((player) => (
               <li key={player.id} className="player-item">
-                <img
-                  src={player.avatarUrl}
-                  alt={player.username}
+                <Avatar
+                  url={player.avatarUrl}
+                  username={player.username}
                   className="avatar-sm"
                 />
                 <span className="player-name">{player.username}</span>
@@ -158,7 +185,7 @@ export default function Lobby({
               <button
                 className="btn-primary full-width"
                 onClick={onStartGame}
-                disabled={!canStart}
+                disabled={!canStart || busy}
               >
                 Start Game
               </button>

@@ -51,6 +51,13 @@ async function settle() {
   await Promise.resolve();
 }
 
+function ready(view: FakeView) {
+  const handler = view.webview.onDidReceiveMessage.mock.calls[0][0] as (
+    message: { type: string },
+  ) => Promise<void>;
+  return handler({ type: "ready" });
+}
+
 beforeEach(() => {
   vi.restoreAllMocks();
 });
@@ -84,6 +91,34 @@ describe("client server configuration", () => {
 });
 
 describe("extension login", () => {
+  it("waits for the webview ready message before restoring a session", async () => {
+    const getSession = vi
+      .spyOn(vscode.authentication, "getSession")
+      .mockResolvedValue({ accessToken: "marker" } as vscode.AuthenticationSession);
+    const view = fakeView();
+    const context = fakeContext();
+    const provider = new GamePanelProvider(
+      context.extensionUri,
+      context,
+      productionConfig,
+    );
+
+    provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    await settle();
+    expect(getSession).not.toHaveBeenCalled();
+
+    const handler = view.webview.onDidReceiveMessage.mock.calls[0][0] as (
+      message: { type: string },
+    ) => Promise<void>;
+    await handler({ type: "ready" });
+
+    expect(getSession).toHaveBeenCalledOnce();
+    expect(view.webview.postMessage).toHaveBeenCalledWith({
+      type: "github_token",
+      token: "marker",
+    });
+  });
+
   it("asks only for read:user on explicit and silent GitHub login", async () => {
     const marker = "synthetic-token-marker";
     const getSession = vi
@@ -98,6 +133,7 @@ describe("extension login", () => {
     );
 
     provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    await ready(view);
     await settle();
     await provider.requestLogin();
 
@@ -133,6 +169,7 @@ describe("extension login", () => {
     );
 
     provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    await ready(view);
     await settle();
     await provider.requestLogin();
 
@@ -151,6 +188,7 @@ describe("extension login", () => {
     const provider = new GamePanelProvider(context.extensionUri, context);
 
     provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    await ready(view);
     await settle();
     await provider.requestLogin();
 
@@ -161,7 +199,7 @@ describe("extension login", () => {
     expect(view.webview.html).not.toContain("__SERVER_URL__");
   });
 
-  it("pins the configured origins in HTML and permits no workspace override", () => {
+  it("pins the configured origins in HTML and permits no workspace override", async () => {
     const getSession = vi
       .spyOn(vscode.authentication, "getSession")
       .mockResolvedValue(undefined);
@@ -179,6 +217,7 @@ describe("extension login", () => {
     );
 
     provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    await ready(view);
 
     expect(view.webview.html).toContain(
       'window.__MRWHITE_CONFIG__ = {"httpOrigin":"https://mr-white.example","wsOrigin":"wss://mr-white.example"}',
@@ -211,6 +250,7 @@ describe("extension login", () => {
     );
 
     provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    void ready(view);
     const oldLogin = provider.requestLogin();
     const newLogin = provider.requestLogin();
     explicitNew.resolve({

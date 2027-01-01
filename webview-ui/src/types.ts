@@ -1,24 +1,20 @@
-export interface User {
-  id: string;
-  username: string;
-  avatarUrl: string;
-  githubId: string;
-}
+import type {
+  ClueView,
+  LeaderboardEntryDTO,
+  PlayerView,
+  RoomStatus,
+  UserDTO,
+} from "../../shared/protocol";
 
-export interface Player {
-  id: string;
-  username: string;
-  avatarUrl: string;
-  isHost: boolean;
-  isAlive: boolean;
-  status: "connected" | "in-lobby" | "in-game" | "disconnected";
-}
+export type User = UserDTO;
+export type Player = PlayerView;
+export type LeaderboardEntry = LeaderboardEntryDTO;
 
 export interface Room {
   code: string;
   players: Player[];
-  hostId: string;
-  status: "waiting" | "playing" | "finished";
+  hostId: string | null;
+  status: RoomStatus;
   maxPlayers: number;
 }
 
@@ -49,14 +45,8 @@ export interface GameState {
   timerDuration: number;
 }
 
-export interface LeaderboardEntry {
-  githubId: string;
-  username: string;
-  avatarUrl: string;
-  gamesPlayed: number;
-  gamesWonAsCivilian: number;
-  gamesWonAsMrWhite: number;
-  totalWins: number;
+export interface SnapshotClues {
+  clues: ClueView[];
 }
 
 export type AppView = "loading" | "login" | "lobby" | "game";
