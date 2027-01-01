@@ -868,6 +868,67 @@ describe("empty room abandonment", () => {
     expect(late.abandoned).toBe(true);
   });
 
+  it("does not settle against stale bindings when disconnects arrive at deadline +1ms", () => {
+    const built = makeWaiting(3);
+    let s = startWithWhite(built.state, built.ps[0], "C");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: built.ps[0].conn }, 30_000);
+    s = vote(s, built.ps[0], "B", 31_000); // A -> B is the only ballot
+    const deadline = s.deadline!;
+
+    // All sockets were lost on a restart; replay their disconnects late from
+    // the bindings still in persisted state. None of them may settle time.
+    for (const p of built.ps) {
+      const r = handleEvent(
+        s,
+        { type: "disconnect", seatId: p.id, connectionId: p.conn },
+        { now: deadline + 1, rng: zero },
+      );
+      expect(r.abandoned).toBeFalsy();
+      expect(r.becameFinished).toBe(false);
+      expect(r.state.status).toBe("playing");
+      expect(r.state.phase).toBe("voting");
+      expect(r.state.lastResult).toBeNull();
+      expect(r.state.scoreRetryAt).toBeNull();
+      expect(deadIds(r.state)).toEqual([]);
+      s = r.state;
+    }
+    expect(s.seats.every((seat) => seat.connectionId === null)).toBe(true);
+
+    // The room then ticks once and enters the normal empty-room grace.
+    const ticked = tick(s, deadline + 1, zero);
+    expect(ticked.abandoned).toBe(false);
+    expect(ticked.state.phase).toBe("voting");
+    expect(ticked.state.abandonAt).toBe(deadline + ABANDON_GRACE_MS);
+    expect(ticked.state.lastResult).toBeNull();
+    expect(deadIds(ticked.state)).toEqual([]);
+  });
+
+  it("drops before the deadline and sets grace through deadline +60s", () => {
+    const built = makeWaiting(3);
+    let s = startWithWhite(built.state, built.ps[0], "C");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: built.ps[0].conn }, 30_000);
+    s = vote(s, built.ps[0], "B", 31_000);
+    const deadline = s.deadline!;
+
+    for (const p of built.ps) {
+      s = send(
+        s,
+        { type: "disconnect", seatId: p.id, connectionId: p.conn },
+        deadline - 1_000,
+      );
+    }
+    expect(s.phase).toBe("voting");
+    expect(s.lastResult).toBeNull();
+
+    const r = tick(s, deadline + 1, zero);
+    expect(r.abandoned).toBe(false);
+    expect(r.state.phase).toBe("voting");
+    expect(r.state.abandonAt).toBe(deadline + ABANDON_GRACE_MS);
+    expect(r.state.lastResult).toBeNull();
+    expect(deadIds(r.state)).toEqual([]);
+    expect(r.state.scoreRetryAt).toBeNull();
+  });
+
   it("keeps time moving when only eliminated spectators stay connected", () => {
     const built = makeWaiting(5);
     let s = startWithWhite(built.state, built.ps[0], "E");

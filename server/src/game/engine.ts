@@ -825,6 +825,10 @@ export function handleEvent(
     const result = applyReconnect(state, event, ctx);
     error = result.error;
     abandoned = result.abandoned ?? false;
+  } else if (event.type === "disconnect") {
+    // A disconnect only unbinds the seat. It never settles time: the room
+    // unbinds every missing socket first and then ticks once.
+    applyDisconnect(state, event, ctx.now);
   } else {
     // Every other client action settles due time before it is accepted.
     const pre = settle(state, ctx.now, ctx.rng);
@@ -858,9 +862,6 @@ export function handleEvent(
           break;
         case "leave":
           applyLeave(state, event, ctx);
-          break;
-        case "disconnect":
-          applyDisconnect(state, event, ctx.now);
           break;
       }
     }
