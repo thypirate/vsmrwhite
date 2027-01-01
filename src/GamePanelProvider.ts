@@ -9,6 +9,7 @@ import {
 export class GamePanelProvider implements vscode.WebviewViewProvider {
   _view?: vscode.WebviewView;
   private readonly _serverConfig: ClientServerConfig;
+  private _loginGeneration = 0;
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
@@ -22,6 +23,7 @@ export class GamePanelProvider implements vscode.WebviewViewProvider {
   }
 
   public resolveWebviewView(webviewView: vscode.WebviewView) {
+    this._loginGeneration += 1;
     this._view = webviewView;
 
     webviewView.webview.options = {
@@ -37,16 +39,25 @@ export class GamePanelProvider implements vscode.WebviewViewProvider {
           await this.requestLogin();
           break;
         case "logout":
+          this._loginGeneration += 1;
           this._view?.webview.postMessage({ type: "logged_out" });
           break;
       }
     });
-    void this._restoreSession(webviewView.webview);
+    void this._restoreSession(
+      webviewView.webview,
+      this._loginGeneration,
+    );
   }
 
   public async requestLogin() {
+    const generation = ++this._loginGeneration;
     if (this._serverConfig.fakeUser) {
-      await this._sendToken(`dev:${this._serverConfig.fakeUser}`);
+      await this._sendToken(
+        `dev:${this._serverConfig.fakeUser}`,
+        generation,
+        this._view?.webview,
+      );
       return;
     }
     if (this._serverConfig.setupRequired) {
@@ -61,19 +72,27 @@ export class GamePanelProvider implements vscode.WebviewViewProvider {
         { createIfNone: true },
       );
       if (session && this._view) {
-        await this._sendToken(session.accessToken);
+        await this._sendToken(
+          session.accessToken,
+          generation,
+          this._view.webview,
+        );
       }
     } catch {
       await vscode.window.showErrorMessage("Mr. White: GitHub login failed.");
     }
   }
 
-  private async _restoreSession(webview: vscode.Webview) {
+  private async _restoreSession(
+    webview: vscode.Webview,
+    generation: number,
+  ) {
     if (this._serverConfig.fakeUser) {
-      await webview.postMessage({
-        type: "github_token",
-        token: `dev:${this._serverConfig.fakeUser}`,
-      });
+      await this._sendToken(
+        `dev:${this._serverConfig.fakeUser}`,
+        generation,
+        webview,
+      );
       return;
     }
     if (this._serverConfig.setupRequired) {
@@ -88,20 +107,30 @@ export class GamePanelProvider implements vscode.WebviewViewProvider {
         { createIfNone: false },
       );
       if (session) {
-        await webview.postMessage({
-          type: "github_token",
-          token: session.accessToken,
-        });
+        await this._sendToken(
+          session.accessToken,
+          generation,
+          webview,
+        );
       }
     } catch {
       // A failed silent lookup leaves the explicit login path available.
     }
   }
 
-  private async _sendToken(token: string) {
-    if (this._view) {
-      await this._view.webview.postMessage({ type: "github_token", token });
+  private async _sendToken(
+    token: string,
+    generation: number,
+    webview = this._view?.webview,
+  ) {
+    if (
+      !webview ||
+      generation !== this._loginGeneration ||
+      webview !== this._view?.webview
+    ) {
+      return;
     }
+    await webview.postMessage({ type: "github_token", token });
   }
 
   private _getHtml(webview: vscode.Webview): string {

@@ -193,4 +193,55 @@ describe("extension login", () => {
     expect(workspace).not.toHaveBeenCalled();
     expect(getSession).toHaveBeenCalledTimes(1);
   });
+
+  it("ignores a silent or explicit login result from an older request", async () => {
+    const silent = deferred<undefined | vscode.AuthenticationSession>();
+    const explicitOld = deferred<undefined | vscode.AuthenticationSession>();
+    const explicitNew = deferred<undefined | vscode.AuthenticationSession>();
+    vi.spyOn(vscode.authentication, "getSession")
+      .mockImplementationOnce(() => silent.promise)
+      .mockImplementationOnce(() => explicitOld.promise)
+      .mockImplementationOnce(() => explicitNew.promise);
+    const view = fakeView();
+    const context = fakeContext();
+    const provider = new GamePanelProvider(
+      context.extensionUri,
+      context,
+      productionConfig,
+    );
+
+    provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    const oldLogin = provider.requestLogin();
+    const newLogin = provider.requestLogin();
+    explicitNew.resolve({
+      accessToken: "new-marker",
+    } as vscode.AuthenticationSession);
+    explicitOld.resolve({
+      accessToken: "old-marker",
+    } as vscode.AuthenticationSession);
+    silent.resolve({
+      accessToken: "silent-marker",
+    } as vscode.AuthenticationSession);
+    await Promise.all([oldLogin, newLogin]);
+
+    expect(view.webview.postMessage).toHaveBeenCalledTimes(1);
+    expect(view.webview.postMessage).toHaveBeenCalledWith({
+      type: "github_token",
+      token: "new-marker",
+    });
+    expect(JSON.stringify(view.webview.postMessage.mock.calls)).not.toContain(
+      "old-marker",
+    );
+    expect(JSON.stringify(view.webview.postMessage.mock.calls)).not.toContain(
+      "silent-marker",
+    );
+  });
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
