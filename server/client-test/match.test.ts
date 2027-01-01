@@ -93,6 +93,30 @@ describe("server-owned match state", () => {
     expect(guessSnapshotAfterError(submitted, 0, 1)).toBeNull();
   });
 
+  it("reopens a guess when match errors advance the sequence", () => {
+    const state = applyMatchMessage(
+      createMatchState(),
+      snapshot({ phase: "guess", myRole: "mr_white" }),
+      1_000,
+    );
+    const submitted = guessSnapshotAfterSend(state.snapshot!, true);
+    const previousErrorSequence = state.errorSequence;
+    const afterError = applyMatchMessage(
+      state,
+      { type: "error", code: "wrong_phase" },
+      2_000,
+    );
+
+    expect(afterError.errorSequence).toBe(previousErrorSequence + 1);
+    const reopened = guessSnapshotAfterError(
+      submitted,
+      previousErrorSequence,
+      afterError.errorSequence,
+    );
+    expect(reopened).toBeNull();
+    expect(shouldAllowGuess(afterError.snapshot!, reopened)).toBe(true);
+  });
+
   it("keeps a failed guess available and allows a retry on a new snapshot", () => {
     const guessSnapshot = snapshot({
       phase: "guess",

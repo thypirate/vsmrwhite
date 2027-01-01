@@ -471,6 +471,60 @@ describe("WebSocket generations", () => {
     expect(socket.close).toHaveBeenCalledOnce();
   });
 
+  it("waits for a reconnect snapshot before sending or leaving", async () => {
+    const snapshot: ServerMessage = {
+      type: "snapshot",
+      serverTime: 1_000,
+      matchId: "match-1",
+      code: "ABC234",
+      language: "pt",
+      status: "playing",
+      phase: "writing",
+      round: 1,
+      deadline: 41_000,
+      hostId: "user-1",
+      maxPlayers: 10,
+      roster: [],
+      clues: [],
+      lastResult: null,
+      myVote: null,
+      myRole: "civilian",
+      word: "island",
+      whiteId: null,
+      winner: null,
+    };
+    const reconnect = async () => {
+      const h = harness();
+      await h.connection.login("token");
+      h.connection.connectRoom("ABCDEF");
+      const first = h.sockets[0];
+      first.open();
+      first.message(snapshot);
+      first.closeFromServer(1006);
+      h.runTimers();
+      const second = h.sockets[1];
+      second.open();
+      return { h, second };
+    };
+
+    const sending = await reconnect();
+    expect(sending.h.connection.send({ type: "sync" })).toBe(false);
+    expect(sending.h.connection.sync()).toBe(false);
+    expect(sending.second.sent.map((frame) => JSON.parse(frame))).toEqual([
+      { type: "auth", token: "token" },
+    ]);
+
+    sending.second.message({ ...snapshot, serverTime: 2_000 });
+    expect(sending.h.connection.send({ type: "sync" })).toBe(true);
+
+    const leaving = await reconnect();
+    leaving.h.connection.leaveRoom();
+    expect(leaving.second.sent.map((frame) => JSON.parse(frame))).toEqual([
+      { type: "auth", token: "token" },
+    ]);
+    expect(leaving.second.close).toHaveBeenCalledOnce();
+  });
+
   it("keeps the token out of the fixed socket URL and host", async () => {
     const h = harness();
     const token = "synthetic-socket-token-marker";
