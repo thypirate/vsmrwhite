@@ -3,7 +3,7 @@ import {
   type ErrorCode,
   type Snapshot,
 } from "../../shared/protocol";
-import type { Room } from "./types";
+import type { AppView, Room } from "./types";
 import type {
   ConnectionStatus,
   StopReason,
@@ -29,6 +29,13 @@ export function snapshotToRoom(snapshot: Snapshot): Room {
     status: snapshot.status,
     maxPlayers: snapshot.maxPlayers,
   };
+}
+
+export function viewAfterLogin(
+  currentView: AppView,
+  hasRoom: boolean,
+): AppView {
+  return hasRoom ? currentView : "lobby";
 }
 
 export function errorCopy(code: ClientError): string | null {

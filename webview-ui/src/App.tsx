@@ -17,6 +17,7 @@ import {
   exitCopy,
   normalizeRoomCode,
   snapshotToRoom,
+  viewAfterLogin,
 } from "./lobby";
 import {
   applyMatchMessage,
@@ -158,8 +159,9 @@ export default function App() {
         if (!session || tokenRef.current !== message.token) return;
         setUser(session.user);
         setLeaderboard(session.leaderboard);
-        clearRoom();
-        setView("lobby");
+        const hasRoom = snapshotRef.current !== null;
+        setView((current) => viewAfterLogin(current, hasRoom));
+        if (!hasRoom) clearRoom();
         return;
       }
       if (message.type === "logged_out") {

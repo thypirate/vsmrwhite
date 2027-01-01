@@ -15,6 +15,7 @@ describe("screen wiring", () => {
     expect(app).toContain("onRoomRetrying:");
     expect(app).toContain("exitCopy(reason)");
     expect(app).toContain("connectionCopy(status)");
+    expect(app).toContain("viewAfterLogin(current, hasRoom)");
     expect(app).toContain("onSendMessage={(message)");
     expect(app).toContain("onGuessWord={(word)");
     expect(app).toContain("?? false");

@@ -8,6 +8,7 @@ import {
   normalizeRoomCode,
   safeAvatarSource,
   snapshotToRoom,
+  viewAfterLogin,
 } from "../../webview-ui/src/lobby";
 
 const snapshot: Snapshot = {
@@ -91,6 +92,12 @@ describe("lobby protocol rules", () => {
     });
     expect(transferred.hostId).toBe("player-2");
     expect(transferred.players[1].isHost).toBe(true);
+  });
+
+  it("preserves the room screen when a login refreshes an active session", () => {
+    expect(viewAfterLogin("lobby", true)).toBe("lobby");
+    expect(viewAfterLogin("game", true)).toBe("game");
+    expect(viewAfterLogin("loading", false)).toBe("lobby");
   });
 
   it("keeps fixed reasons for denied rooms without exposing server text", () => {

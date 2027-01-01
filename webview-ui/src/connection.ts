@@ -132,10 +132,12 @@ export class MrWhiteConnection {
   async login(token: string): Promise<SessionResponse | null> {
     if (this.disposed) return null;
     const roomToRejoin = this.desiredRoom;
+    const tokenChanged = this.token !== token;
     this.token = token;
-    this.cancelSocket();
     const generation = ++this.requestGeneration;
-    this.callbacks.onStatus?.("connecting");
+    if (!roomToRejoin) {
+      this.callbacks.onStatus?.("connecting");
+    }
     const result = await this.requestJson<SessionResponse>(
       "/v1/session",
       {
@@ -145,12 +147,17 @@ export class MrWhiteConnection {
       generation,
     );
     if (!this.isCurrentRequest(generation)) return null;
-    if (roomToRejoin && this.desiredRoom === roomToRejoin && this.token) {
+    if (
+      roomToRejoin &&
+      tokenChanged &&
+      this.desiredRoom === roomToRejoin &&
+      this.token
+    ) {
+      this.cancelSocket();
       this.retryIndex = 0;
-      this.hasRoomSnapshot = false;
       this.callbacks.onRoomRetrying?.(false);
       this.openSocket();
-    } else if (!result) {
+    } else if (!result && !roomToRejoin) {
       this.callbacks.onStatus?.("disconnected");
     }
     return result;
@@ -222,6 +229,9 @@ export class MrWhiteConnection {
   }
 
   logout(): void {
+    if (this.socket?.readyState === SOCKET_OPEN) {
+      this.socket.send(JSON.stringify({ type: "leave_room" }));
+    }
     this.desiredRoom = null;
     this.retryIndex = 0;
     this.token = null;

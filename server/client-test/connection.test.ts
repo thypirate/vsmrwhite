@@ -279,6 +279,58 @@ describe("HTTP transport", () => {
     });
     expect(h.events.tokenCleared).not.toHaveBeenCalled();
   });
+
+  it("keeps the live room socket during a same-token session refresh", async () => {
+    const h = harness();
+    await h.connection.login("token");
+    h.connection.connectRoom("ABCDEF");
+    const socket = h.sockets[0];
+    socket.open();
+    socket.message({
+      type: "snapshot",
+      serverTime: 1_000,
+      matchId: "match-1",
+      code: "ABC234",
+      language: "pt",
+      status: "waiting",
+      phase: "waiting",
+      round: 0,
+      deadline: null,
+      hostId: "user-1",
+      maxPlayers: 10,
+      roster: [],
+      clues: [],
+      lastResult: null,
+      myVote: null,
+      myRole: null,
+      word: null,
+      whiteId: null,
+      winner: null,
+    });
+
+    await expect(h.connection.login("token")).resolves.toEqual(session);
+
+    expect(h.sockets).toHaveLength(1);
+    expect(socket.close).not.toHaveBeenCalled();
+    expect(h.events.statuses).toHaveBeenLastCalledWith("connected");
+  });
+
+  it("keeps the old room socket open until a new-token login settles", async () => {
+    const h = harness();
+    await h.connection.login("old-token");
+    h.connection.connectRoom("ABCDEF");
+    const oldSocket = h.sockets[0];
+    const response = deferred<Response>();
+    h.fetch.mockImplementationOnce(() => response.promise);
+
+    const login = h.connection.login("new-token");
+
+    expect(oldSocket.close).not.toHaveBeenCalled();
+    response.resolve(jsonResponse(session));
+    await expect(login).resolves.toEqual(session);
+    expect(oldSocket.close).toHaveBeenCalledOnce();
+    expect(h.sockets).toHaveLength(2);
+  });
 });
 
 describe("WebSocket generations", () => {
@@ -551,6 +603,20 @@ describe("WebSocket generations", () => {
         );
       }
     }
+  });
+
+  it("sends a deliberate leave before logout closes the room socket", async () => {
+    const h = harness();
+    await h.connection.login("token");
+    h.connection.connectRoom("ABCDEF");
+    const socket = h.sockets[0];
+
+    h.connection.logout();
+
+    expect(socket.sent.map((frame) => JSON.parse(frame))).toContainEqual({
+      type: "leave_room",
+    });
+    expect(socket.close).toHaveBeenCalledOnce();
   });
 
   it("uses a fixed retry sequence and stops after six retries", async () => {
