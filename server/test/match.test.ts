@@ -1706,6 +1706,187 @@ describe("Room match alarms and delivery", () => {
     expect(clueWrites.kvPut).toBe(1);
     expect(clueWrites.setAlarm).toBe(1);
   });
+
+  it("unbinds the right seat when a broadcast send fails", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number] = [1901, 1902, 1903];
+    await createRoom(code, ids[0]);
+    const clients: Record<number, Client> = {};
+    for (const id of ids) clients[id] = await join(code, id);
+    const waiting = await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    send(clients[ids[0]], { type: "start_game", ...stampOf(waiting) });
+    const writing = await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "writing",
+    );
+
+    await runInDurableObject(roomStub(code), (_instance, state) => {
+      const broken = state
+        .getWebSockets()
+        .find(
+          (ws) =>
+            (ws.deserializeAttachment() as SocketAttachment).userId === "1902",
+        );
+      expect(broken).toBeTruthy();
+      broken!.send = () => {
+        throw new Error("synthetic broadcast send failure");
+      };
+    });
+
+    send(clients[1901], {
+      type: "chat",
+      ...stampOf(writing),
+      message: "after broken send",
+    });
+
+    await until(async () => {
+      const { record } = await readRoom(code);
+      const brokenSeat = record?.game.seats.find((seat) => seat.id === "1902");
+      const otherA = record?.game.seats.find((seat) => seat.id === "1901");
+      const otherB = record?.game.seats.find((seat) => seat.id === "1903");
+      return (
+        brokenSeat?.connectionId === null &&
+        otherA?.connectionId !== null &&
+        otherB?.connectionId !== null
+      );
+    }, "failed sender seat reconciled");
+  });
+
+  it("keeps tokens, words, guesses and White identity out of console output", async () => {
+    const consoleCalls: unknown[][] = [];
+    const levels = ["log", "info", "warn", "error", "debug"] as const;
+    const spies = levels.map((level) => {
+      const spy = vi.spyOn(console, level);
+      spy.mockImplementation((...args: unknown[]) => {
+        consoleCalls.push(args);
+      });
+      return spy;
+    });
+
+    try {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response("nope", { status: 401 })),
+      );
+      const httpResponse = await exports.default.fetch(
+        new Request("https://worker.test/v1/session", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer tok-CONSOLE-SECRET-7D",
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        }),
+      );
+      expect(httpResponse.status).toBe(401);
+
+      const socketCode = freshCode();
+      await createRoom(socketCode, 1950);
+      const badSocket = await connectRoom(socketCode);
+      auth(badSocket, "tok-CONSOLE-SOCKET-7D");
+      expect((await badSocket.waitForClose()).code).toBe(CLOSE_CODE.denied);
+
+      const matchCode = freshCode();
+      const ids: [number, number, number] = [1951, 1952, 1953];
+      mockGithub();
+      await createRoom(matchCode, ids[0]);
+      const finished = await playToFinished(matchCode, ids, {
+        guess: "CONSOLE-GUESS-SECRET-7D",
+      });
+
+      const consoleText = consoleCalls
+        .flat()
+        .map((value) => {
+          if (typeof value === "string") return value;
+          try {
+            return JSON.stringify(value);
+          } catch {
+            return String(value);
+          }
+        })
+        .join("\n");
+      expect(consoleText).not.toContain("tok-CONSOLE-SECRET-7D");
+      expect(consoleText).not.toContain("tok-CONSOLE-SOCKET-7D");
+      expect(consoleText).not.toContain("CONSOLE-GUESS-SECRET-7D");
+      expect(consoleText).not.toContain(finished.word);
+      expect(consoleText).not.toContain(finished.whiteId);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("round-trips 200 maximum clues with multibyte Unicode through eviction", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number, number, number, number, number, number, number, number] = [
+      2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010,
+    ];
+    await createRoom(code, ids[0]);
+    const clients: Record<number, Client> = {};
+    for (const id of ids) clients[id] = await join(code, id);
+    const waiting = await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    send(clients[ids[0]], { type: "start_game", ...stampOf(waiting) });
+    const writing = await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "writing",
+    );
+    const stamp = stampOf(writing);
+    const clueText = `7C-${"A".repeat(417)}${"€".repeat(50)}${"😀".repeat(10)}${"Z".repeat(10)}`;
+    expect(clueText).toHaveLength(500);
+    expect(new TextEncoder().encode(clueText).length).toBeGreaterThan(500);
+
+    const sendClues = (id: number, count: number) => {
+      for (let i = 0; i < count; i += 1) {
+        send(clients[id], { type: "chat", ...stamp, message: clueText });
+      }
+    };
+    sendClues(ids[0], 18);
+    for (const id of ids.slice(1)) sendClues(id, 19);
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.clues.length === 189;
+    }, "189 clues persisted");
+
+    const replacement = await join(code, ids[1]);
+    for (let i = 0; i < 11; i += 1) {
+      send(replacement, { type: "chat", ...stamp, message: clueText });
+    }
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.clues.length === 200;
+    }, "200 clues persisted");
+
+    const farDeadline = Date.now() + 10 * 60_000;
+    await patchGame(code, (game) => {
+      game.deadline = farDeadline;
+    });
+    await setRoomAlarm(code, farDeadline);
+    await evictDurableObject(roomStub(code), { webSockets: "close" });
+
+    const stored = await readRoom(code);
+    expect(stored.record?.game.seats).toHaveLength(10);
+    expect(stored.record?.game.clues).toHaveLength(200);
+    for (const clue of stored.record!.game.clues) {
+      expect(clue.text).toBe(clueText);
+      expect(clue.text).toHaveLength(500);
+    }
+
+    const returned = await join(code, ids[2]);
+    const snapshot = await waitForSnapshot(
+      returned,
+      (message) => message.phase === "writing" && message.clues.length === 200,
+    );
+    expect(snapshot.clues).toHaveLength(200);
+    expect(snapshot.clues[199].text).toBe(clueText);
+  });
 });
 
 describe("Room score delivery", () => {

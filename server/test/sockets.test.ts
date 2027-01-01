@@ -797,6 +797,177 @@ describe("Room sockets and seats", () => {
     }, "auth after hibernate");
     expect(pending.close).toBeNull();
   });
+
+  it("counts the 4 KiB frame limit in UTF-8 bytes and rejects binary frames", async () => {
+    const code = freshCode();
+    const github = mockGithub();
+    await createRoom(code, 501);
+    const client = await connectRoom(code);
+
+    const oversizedToken = "€".repeat(2000);
+    const textFrame = JSON.stringify({ type: "auth", token: oversizedToken });
+    expect(new TextEncoder().encode(textFrame).length).toBeGreaterThan(4096);
+    expect(textFrame.length).toBeLessThan(4096);
+    send(client, textFrame);
+
+    const firstError = (await client.waitForMessage(
+      (message) => message.type === "error",
+    )) as ErrorMessage;
+    expect(firstError).toEqual({ type: "error", code: "bad_request" });
+    expect(github).not.toHaveBeenCalled();
+    expect(client.close).toBeNull();
+
+    client.ws.send(new Uint8Array(12).buffer);
+    await until(
+      () =>
+        client.messages.filter((message) => message.type === "error").length >=
+        2,
+      "binary frame error",
+    );
+    expect(
+      client.messages.filter((message) => message.type === "error").at(-1),
+    ).toEqual({ type: "error", code: "bad_request" });
+
+    client.ws.send(new Uint8Array(5000).buffer);
+    await until(
+      () =>
+        client.messages.filter((message) => message.type === "error").length >=
+        3,
+      "oversized binary frame error",
+    );
+    expect(
+      client.messages.filter((message) => message.type === "error").at(-1),
+    ).toEqual({ type: "error", code: "bad_request" });
+  });
+
+  it("closes 4004 and leaves no state when deletion wins during GitHub verification", async () => {
+    const code = freshCode();
+    let releaseVerification: () => void = () => {};
+    const verificationGate = new Promise<void>((resolve) => {
+      releaseVerification = resolve;
+    });
+    const github = mockGithub(async () => {
+      await verificationGate;
+      return githubJson(901);
+    });
+    await createRoom(code, 900);
+    const client = await connectRoom(code);
+    auth(client, "tok-901");
+    await until(() => github.mock.calls.length === 1, "GitHub call started");
+
+    await runInDurableObject(roomStub(code), async (_instance, state) => {
+      await state.storage.deleteAll();
+    });
+    releaseVerification();
+
+    expect((await client.waitForClose()).code).toBe(CLOSE_CODE.gone);
+    const after = await readRoom(code);
+    expect(after.record).toBeUndefined();
+    expect(after.keys).toEqual([]);
+    expect(after.alarm).toBeNull();
+  });
+
+  it("unbinds only the seat whose socket reports an error", async () => {
+    const code = freshCode();
+    mockGithub();
+    await createRoom(code, 601);
+    await join(code, 601);
+    await join(code, 602);
+
+    await runInDurableObject(roomStub(code), async (instance, state) => {
+      const socket = state
+        .getWebSockets()
+        .find(
+          (ws) =>
+            (ws.deserializeAttachment() as SocketAttachment).userId === "601",
+        );
+      expect(socket).toBeTruthy();
+      const methods = instance as unknown as {
+        webSocketError: (ws: WebSocket, error: unknown) => Promise<void>;
+      };
+      await methods.webSocketError(socket!, new Error("synthetic socket error"));
+    });
+
+    const record = await until(async () => {
+      const { record: current } = await readRoom(code);
+      const seats = current?.game.seats ?? [];
+      const remaining = seats[0];
+      return seats.length === 1 &&
+        remaining?.id === "602" &&
+        remaining.connectionId !== null
+        ? current
+        : null;
+    }, "only erroring waiting seat removed");
+    expect(record.game.seats).toHaveLength(1);
+    expect(record.game.seats[0].id).toBe("602");
+  });
+
+  it("does not let an old match attachment read or act after code reuse", async () => {
+    const code = freshCode();
+    mockGithub();
+    await createRoom(code, 701);
+    const oldClient = await join(code, 701);
+    const oldRoom = await readRoom(code);
+    const oldMatchId = oldRoom.record!.game.matchId;
+
+    oldClient.ws.close(1000, "delete old room");
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.seats.length === 0 ? record : null;
+    }, "old room empties");
+    await runInDurableObject(roomStub(code), (_instance, state) => {
+      const record = state.storage.kv.get<RoomRecord>(STATE_KEY)!;
+      record.game.cleanupAt = Date.now() - 1;
+      state.storage.kv.put(STATE_KEY, record);
+    });
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    expect((await readRoom(code)).record).toBeUndefined();
+
+    await createRoom(code, 701);
+    const newClient = await join(code, 701);
+    const newRoom = await readRoom(code);
+    const newMatchId = newRoom.record!.game.matchId;
+    const newAttachment = (await readAttachments(code))[0].att;
+    expect(newAttachment.matchId).toBe(newMatchId);
+
+    const oldAttachment: SocketAttachment = {
+      ...newAttachment,
+      matchId: oldMatchId,
+    };
+    const sent: string[] = [];
+    await runInDurableObject(roomStub(code), async (instance) => {
+      const fake = {
+        readyState: 1,
+        deserializeAttachment: () => ({ ...oldAttachment }),
+        serializeAttachment: () => {},
+        close: () => {},
+        send: (data: string) => {
+          sent.push(data);
+        },
+      } as unknown as WebSocket;
+      const methods = instance as unknown as {
+        webSocketMessage: (ws: WebSocket, message: string) => Promise<void>;
+      };
+      await methods.webSocketMessage(fake, JSON.stringify({ type: "sync" }));
+      await methods.webSocketMessage(
+        fake,
+        JSON.stringify({
+          type: "start_game",
+          matchId: newMatchId,
+          round: 0,
+          phase: "waiting",
+        }),
+      );
+    });
+
+    expect(sent).toEqual([]);
+    const after = await readRoom(code);
+    expect(after.record?.game.matchId).toBe(newMatchId);
+    expect(after.record?.game.status).toBe("waiting");
+    expect(after.record?.game.phase).toBeNull();
+    expect(after.record?.game.seats).toHaveLength(1);
+    expect(newClient.close).toBeNull();
+  });
 });
 
 type CLOSE_CODE_VALUE = number;
