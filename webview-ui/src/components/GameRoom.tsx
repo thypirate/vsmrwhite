@@ -105,14 +105,7 @@ export default function GameRoom({
     };
     const delay = countdownMilliseconds(match);
     const timer = setTimeout(syncIfVisible, delay);
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") onSync();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
+    return () => clearTimeout(timer);
   }, [elapsedDeadlineKey, match, onSync]);
 
   useEffect(() => {

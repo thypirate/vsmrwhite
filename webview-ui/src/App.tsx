@@ -218,6 +218,23 @@ export default function App() {
     };
   }, [applyServerMessage, clearRoom, clearSession]);
 
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (
+        document.visibilityState === "visible" &&
+        snapshotRef.current
+      ) {
+        connectionRef.current?.sync();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () =>
+      document.removeEventListener(
+        "visibilitychange",
+        handleVisibility,
+      );
+  }, []);
+
   const refreshSession = useCallback(async () => {
     if (!connectionRef.current) return;
     setBusy(true);

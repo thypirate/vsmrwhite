@@ -6,6 +6,20 @@ async function source(path: string): Promise<string> {
 }
 
 describe("screen wiring", () => {
+  it("owns visibility resync in App for every room view", async () => {
+    const [app, game] = await Promise.all([
+      source("../../webview-ui/src/App.tsx"),
+      source("../../webview-ui/src/components/GameRoom.tsx"),
+    ]);
+
+    expect(app).toContain(
+      'document.addEventListener("visibilitychange"',
+    );
+    expect(game).not.toContain(
+      'document.addEventListener("visibilitychange"',
+    );
+  });
+
   it("keeps an active room screen and sends no room to the lobby", async () => {
     vi.stubGlobal("acquireVsCodeApi", () => ({ postMessage: vi.fn() }));
     const { applySuccessfulLogin } = await import(
