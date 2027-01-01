@@ -12,5 +12,5 @@
     "noFallthroughCasesInSwitch": true,
     "types": []
   },
-  "include": ["src", "../shared"]
+  "include": ["src", "../shared", "worker-configuration.d.ts"]
 }
