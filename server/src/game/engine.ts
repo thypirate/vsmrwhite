@@ -360,7 +360,11 @@ function finishMatch(state: GameState, winner: Winner, now: number): void {
   state.winner = winner;
   state.endedAt = now;
   state.ballots = [];
-  state.cleanupAt = now + FINISHED_TTL_MS;
+  // Keep cleanupAt null while anyone is connected. It is armed for ten
+  // minutes empty when the last seat drops or leaves, or immediately from
+  // finish when nobody is connected.
+  state.cleanupAt =
+    connectedSeats(state).length === 0 ? now + FINISHED_TTL_MS : null;
   // Queue scoring once. The room reserves the retry time before the call.
   state.scoreRetryAt = now;
 }
@@ -580,6 +584,10 @@ function applyDisconnect(
   }
   // In play the seat, life and ballot are kept. No D6 check after a drop.
   recomputeHost(state);
+  if (state.status === "finished") {
+    state.cleanupAt =
+      connectedSeats(state).length === 0 ? now + FINISHED_TTL_MS : null;
+  }
 }
 
 function applyLeave(
@@ -601,6 +609,14 @@ function applyLeave(
   seat.left = true;
   seat.connectionId = null;
   recomputeHost(state);
+
+  if (state.status === "finished") {
+    state.cleanupAt =
+      connectedSeats(state).length === 0
+        ? ctx.now + FINISHED_TTL_MS
+        : null;
+    return;
+  }
 
   if (state.status === "playing" && state.phase === "voting") {
     maybeResolveEarly(state, ctx.now, ctx.rng);
@@ -624,6 +640,7 @@ function applyReconnect(
   seat.connectionId = event.connectionId;
   seat.left = false;
   if (state.hostId === null) recomputeHost(state);
+  if (state.status === "finished") state.cleanupAt = null;
 
   if (state.abandonAt !== null) {
     // A verified seat returned inside the grace window: clear it and settle

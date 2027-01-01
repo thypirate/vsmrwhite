@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { SnapshotPhase } from "../../../shared/protocol";
 import {
   ABANDON_GRACE_MS,
+  FINISHED_TTL_MS,
   GUESS_MS,
   RESULT_MS,
   VOTING_MS,
@@ -998,6 +999,114 @@ describe("empty room abandonment", () => {
     s = tickPast(s, zero); // voting timeout resolves via D5
     expect(s.abandonAt).toBeNull();
     expect(deadIds(s)).toHaveLength(2);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Finished room cleanup                                               */
+/* ------------------------------------------------------------------ */
+
+describe("finished room cleanup", () => {
+  function finishedEscape() {
+    const built = makeWaiting(3);
+    let s = startWithWhite(built.state, built.ps[0], "C");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: built.ps[0].conn }, 30_000);
+    s = vote(s, built.ps[0], "B", 31_000);
+    s = vote(s, built.ps[2], "B", 32_000);
+    s = vote(s, built.ps[1], "C", 33_000); // escape finish at 33 s
+    expect(s.status).toBe("finished");
+    expect(s.winner).toBe("mr_white");
+    expect(s.endedAt).toBe(33_000);
+    return { s, ps: built.ps };
+  }
+
+  it("keeps cleanupAt null while seats are connected, then arms +10 min on the last drop", () => {
+    const { s: finished, ps } = finishedEscape();
+    expect(finished.cleanupAt).toBeNull();
+
+    // Simulate a stored score acknowledgement before any drop.
+    let s: GameState = { ...finished, scoreRetryAt: null };
+    const lastDrop = finished.endedAt! + 9 * 60_000;
+    for (const p of ps.slice(0, 2)) {
+      const r = handleEvent(
+        s,
+        { type: "disconnect", seatId: p.id, connectionId: p.conn },
+        { now: lastDrop, rng: zero },
+      );
+      expect(r.state.cleanupAt).toBeNull();
+      s = r.state;
+    }
+    const last = handleEvent(
+      s,
+      { type: "disconnect", seatId: ps[2].id, connectionId: ps[2].conn },
+      { now: lastDrop, rng: zero },
+    );
+    expect(last.state.cleanupAt).toBe(lastDrop + FINISHED_TTL_MS);
+    expect(last.state.scoreRetryAt).toBeNull();
+  });
+
+  it("clears cleanup on a return and re-arms ten minutes after the last leave", () => {
+    const { s: finished, ps } = finishedEscape();
+    const lastDrop = finished.endedAt! + 9 * 60_000;
+    let s = finished;
+    for (const p of ps) {
+      s = send(
+        s,
+        { type: "disconnect", seatId: p.id, connectionId: p.conn },
+        lastDrop,
+      );
+    }
+    expect(s.cleanupAt).toBe(lastDrop + FINISHED_TTL_MS);
+
+    // Returning keeps the room alive: cleanupAt is null while connected.
+    const returnAt = finished.endedAt! + 10 * 60_000;
+    s = send(
+      s,
+      { type: "reconnect", seatId: "A", connectionId: "conn-A-return" },
+      returnAt,
+    );
+    expect(s.cleanupAt).toBeNull();
+
+    const leaveAt = finished.endedAt! + 11 * 60_000;
+    const left = handleEvent(
+      s,
+      { type: "leave", seatId: "A", connectionId: "conn-A-return" },
+      { now: leaveAt, rng: zero },
+    );
+    expect(left.state.cleanupAt).toBe(leaveAt + FINISHED_TTL_MS);
+    expect(left.state.cleanupAt!).toBeGreaterThan(leaveAt);
+  });
+
+  it("arms finish +10 min when nobody is connected at finish", () => {
+    const built = makeWaiting(3);
+    let s = startWithWhite(built.state, built.ps[0], "C");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: built.ps[0].conn }, 30_000);
+    s = vote(s, built.ps[0], "B", 31_000); // A -> B
+    s = send(
+      s,
+      { type: "disconnect", seatId: "A", connectionId: built.ps[0].conn },
+      31_500,
+    );
+    s = vote(s, built.ps[1], "C", 32_000); // B -> C
+    s = send(
+      s,
+      { type: "disconnect", seatId: "B", connectionId: built.ps[1].conn },
+      32_500,
+    );
+    // C is the last connected seat and leaves without voting. D6 resolves
+    // A->B and B->C as a tie; a zero draw picks B, leaving one civilian (A)
+    // and giving White the escape. Nobody is connected at finish.
+    const r = handleEvent(
+      s,
+      { type: "leave", seatId: "C", connectionId: built.ps[2].conn },
+      { now: 33_000, rng: zero },
+    );
+    expect(r.error).toBeUndefined();
+    expect(r.becameFinished).toBe(true);
+    expect(r.state.status).toBe("finished");
+    expect(r.state.winner).toBe("mr_white");
+    expect(r.state.seats.every((seat) => seat.connectionId === null)).toBe(true);
+    expect(r.state.cleanupAt).toBe(33_000 + FINISHED_TTL_MS);
   });
 });
 
