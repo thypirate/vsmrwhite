@@ -18,6 +18,7 @@ export interface MatchState {
   typingUsers: TypingUser[];
   ending: GameEndMessage | null;
   serverOffsetMs: number;
+  errorSequence: number;
 }
 
 export function createMatchState(): MatchState {
@@ -27,6 +28,7 @@ export function createMatchState(): MatchState {
     typingUsers: [],
     ending: null,
     serverOffsetMs: 0,
+    errorSequence: 0,
   };
 }
 
@@ -49,6 +51,7 @@ export function applyMatchMessage(
       typingUsers: [],
       ending,
       serverOffsetMs: message.serverTime - receivedAt,
+      errorSequence: state.errorSequence,
     };
   }
 
@@ -90,7 +93,7 @@ export function applyMatchMessage(
       }
       return { ...state, ending: message };
     case "error":
-      return state;
+      return { ...state, errorSequence: state.errorSequence + 1 };
   }
 }
 
@@ -134,11 +137,25 @@ export function clueAfterSend(
   return sent ? "" : draft;
 }
 
+export function guessText(value: string): string | null {
+  return clueText(value);
+}
+
 export function guessSnapshotAfterSend(
   snapshot: Snapshot,
   sent: boolean,
 ): Snapshot | null {
   return sent ? snapshot : null;
+}
+
+export function guessSnapshotAfterError(
+  submittedSnapshot: Snapshot | null,
+  previousErrorSequence: number,
+  currentErrorSequence: number,
+): Snapshot | null {
+  return currentErrorSequence > previousErrorSequence
+    ? null
+    : submittedSnapshot;
 }
 
 export function shouldAllowGuess(

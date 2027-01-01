@@ -107,6 +107,7 @@ export default function App() {
         return;
       }
       if (message.type === "error") {
+        setMatch((current) => applyMatchMessage(current, message));
         setError(errorCopy(message.code));
         return;
       }

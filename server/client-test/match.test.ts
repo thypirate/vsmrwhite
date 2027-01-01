@@ -12,7 +12,9 @@ import {
   clueText,
   createMatchState,
   countdownMilliseconds,
+  guessSnapshotAfterError,
   guessSnapshotAfterSend,
+  guessText,
   shouldAllowGuess,
   shouldSendTypingStop,
 } from "../../webview-ui/src/match";
@@ -76,6 +78,15 @@ function clue(id: string, text: string): ChatMessageEvent {
 }
 
 describe("server-owned match state", () => {
+  it("limits guesses and reopens them after a server error", () => {
+    const guessSnapshot = snapshot({ phase: "guess" });
+    const submitted = guessSnapshotAfterSend(guessSnapshot, true);
+
+    expect(guessText(` ${"a".repeat(500)} `)).toHaveLength(500);
+    expect(guessText("x".repeat(501))).toBeNull();
+    expect(guessSnapshotAfterError(submitted, 0, 1)).toBeNull();
+  });
+
   it("keeps a failed guess available and allows a retry on a new snapshot", () => {
     const guessSnapshot = snapshot({
       phase: "guess",

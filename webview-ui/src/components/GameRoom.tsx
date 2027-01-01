@@ -5,7 +5,9 @@ import {
   clueAfterSend,
   clueText,
   countdownMilliseconds,
+  guessSnapshotAfterError,
   guessSnapshotAfterSend,
+  guessText,
   shouldAllowGuess,
   shouldSendTypingStop,
   type MatchState,
@@ -58,6 +60,7 @@ export default function GameRoom({
     null,
   );
   const typingActiveRef = useRef(false);
+  const errorSequenceRef = useRef(match.errorSequence);
   const bottomRef = useRef<HTMLDivElement>(null);
   const syncKeyRef = useRef<string | null>(null);
 
@@ -121,6 +124,18 @@ export default function GameRoom({
   }, [snapshot.matchId, snapshot.round]);
 
   useEffect(() => {
+    const previousErrorSequence = errorSequenceRef.current;
+    errorSequenceRef.current = match.errorSequence;
+    setSubmittedGuessSnapshot((current) =>
+      guessSnapshotAfterError(
+        current,
+        previousErrorSequence,
+        match.errorSequence,
+      ),
+    );
+  }, [match.errorSequence]);
+
+  useEffect(() => {
     if (
       snapshot.phase === "writing" ||
       !typingActiveRef.current
@@ -163,6 +178,14 @@ export default function GameRoom({
     const sent = onSendMessage(text);
     setInput(clueAfterSend(input, sent));
     if (sent) stopTyping();
+  };
+
+  const handleGuess = () => {
+    const text = guessText(guessInput);
+    if (!text) return;
+    setSubmittedGuessSnapshot(
+      guessSnapshotAfterSend(snapshot, onGuessWord(text)),
+    );
   };
 
   if (match.ending) {
@@ -321,32 +344,19 @@ export default function GameRoom({
                   onKeyDown={(event) => {
                     if (
                       event.key === "Enter" &&
-                      guessInput.trim()
+                      guessText(guessInput)
                     ) {
-                      setSubmittedGuessSnapshot(
-                        guessSnapshotAfterSend(
-                          snapshot,
-                          onGuessWord(guessInput.trim()),
-                        ),
-                      );
+                      handleGuess();
                     }
                   }}
+                  maxLength={CLUE_MAX_LENGTH}
                   placeholder="Your guess…"
                   autoFocus
                 />
                 <button
                   className="btn-primary"
-                  onClick={() => {
-                    if (guessInput.trim()) {
-                      setSubmittedGuessSnapshot(
-                        guessSnapshotAfterSend(
-                          snapshot,
-                          onGuessWord(guessInput.trim()),
-                        ),
-                      );
-                    }
-                  }}
-                  disabled={!guessInput.trim()}
+                  onClick={handleGuess}
+                  disabled={!guessText(guessInput)}
                 >
                   Guess
                 </button>
