@@ -309,7 +309,7 @@ export default function GameRoom({
         )}
 
       {/* Chat input */}
-      {phase === "start" && isAlive ? (
+      {phase === "start" && isAlive && (
         <div className="chat-input-area">
           {isHost && (
             <button className="btn-small btn-warning" onClick={onStartVote}>
@@ -335,7 +335,7 @@ export default function GameRoom({
             </div>
           )}
         </div>
-      ) : null}
+      )}
     </div>
   );
 }
