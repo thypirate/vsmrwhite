@@ -1425,6 +1425,96 @@ describe("Room match alarms and delivery", () => {
     expect(after.record?.game.cleanupAt).toBeNull();
   });
 
+  it("sends a finishing rejoin snapshot before the terminal game_end", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number] = [1801, 1802, 1803];
+    await createRoom(code, ids[0]);
+    const clients: Record<number, Client> = {};
+    for (const id of ids) clients[id] = await join(code, id);
+    const waiting = await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    send(clients[ids[0]], { type: "start_game", ...stampOf(waiting) });
+    const writing = await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "writing",
+    );
+    const matchId = writing.matchId;
+    const writingStamp = stampOf(writing);
+    send(clients[ids[0]], { type: "start_vote", ...writingStamp });
+    await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "voting",
+    );
+    const stored = await readRoom(code);
+    const whiteId = stored.record!.game.whiteId!;
+    const civilians = ids.filter((id) => String(id) !== whiteId);
+    const votingStamp = { matchId, round: 1, phase: "voting" as const };
+
+    send(clients[civilians[0]], {
+      type: "vote",
+      ...votingStamp,
+      targetId: whiteId,
+    });
+    await waitBallots(code, 1);
+    send(clients[civilians[1]], {
+      type: "vote",
+      ...votingStamp,
+      targetId: whiteId,
+    });
+    await waitBallots(code, 2);
+    send(clients[Number(whiteId)], {
+      type: "vote",
+      ...votingStamp,
+      targetId: String(civilians[0]),
+    });
+    await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "guess",
+    );
+
+    for (const id of ids) clients[id].ws.close(1000, "drop");
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.seats.every((seat) => seat.connectionId === null);
+    }, "all guess-phase seats dropped");
+    await patchGame(code, (game) => {
+      game.deadline = Date.now() - 1000;
+    });
+
+    const returning = await connectRoom(code);
+    auth(returning, "tok-1801");
+    const end = (await returning.waitForMessage(
+      (message) => message.type === "game_end" && message.matchId === matchId,
+    )) as GameEndMessage;
+
+    const snapshotIndex = returning.messages.findIndex(
+      (message) => message.type === "snapshot",
+    );
+    const endIndex = returning.messages.findIndex(
+      (message) => message.type === "game_end",
+    );
+    expect(snapshotIndex).toBeGreaterThanOrEqual(0);
+    expect(endIndex).toBeGreaterThan(snapshotIndex);
+    const snapshot = returning.messages[snapshotIndex] as Snapshot;
+    expect(snapshot.phase).toBe("finished");
+    expect(snapshot.status).toBe("finished");
+    expect(snapshot.matchId).toBe(matchId);
+    expect(snapshot.whiteId).toBe(whiteId);
+    expect(snapshot.word).toBe(end.word);
+    expect(snapshot.roster).toHaveLength(3);
+    expect(snapshot.roster.map((player) => player.username).sort()).toEqual([
+      "user1801",
+      "user1802",
+      "user1803",
+    ]);
+    expect(
+      returning.messages.filter((message) => message.type === "game_end"),
+    ).toHaveLength(1);
+  });
+
   it("reconciles a full ten-seat match after close-force eviction and admits every original seat back", async () => {
     const code = freshCode();
     mockGithub();

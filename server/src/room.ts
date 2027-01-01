@@ -1003,7 +1003,13 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         }
       }
 
-      if (hk.becameFinished || step.becameFinished) {
+      if (step.becameFinished) {
+        // The reconnect itself settled the overdue terminal phase. Give the
+        // returning socket its private finished snapshot before the terminal
+        // event; game_end remains the only terminal broadcast.
+        await this.deliverSnapshotToSeat(current, ws, currentAtt!, afterNow);
+        await this.deliverGameEnd(current, afterNow);
+      } else if (hk.becameFinished) {
         await this.deliverGameEnd(current, afterNow);
       } else {
         await this.deliverSnapshots(current, afterNow);
