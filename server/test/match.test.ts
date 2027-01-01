@@ -1865,6 +1865,11 @@ describe("Room match alarms and delivery", () => {
         otherB?.connectionId !== null
       );
     }, "failed sender seat reconciled");
+    expect((await clients[1902].waitForClose()).code).toBe(1011);
+
+    const after = await readRoom(code);
+    expect(after.record?.game.phase).toBe("writing");
+    expect(after.alarm).toBe(after.record?.game.deadline);
   });
 
   it("keeps tokens, words, guesses and White identity out of console output", async () => {

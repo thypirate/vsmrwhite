@@ -488,6 +488,9 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
           att.expired = true;
           this.saveAttachment(ws, att);
         }
+        // A failed outbound send means this socket is no longer usable. Close
+        // it even if its room state has already disappeared.
+        closeSocket(ws, 1011, "error");
       }
       const current = this.readRecord();
       if (!current) return;
@@ -599,10 +602,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
 
     private async sendError(ws: WebSocket, code: ErrorCode): Promise<void> {
       if (this.send(ws, buildError(code))) return;
-      const att = this.attachment(ws);
-      if (att && att.userId !== null) {
-        await this.reconcileFailedSockets([ws]);
-      }
+      await this.reconcileFailedSockets([ws]);
     }
 
     private deny(ws: WebSocket, code: ErrorCode, closeCode: number): void {

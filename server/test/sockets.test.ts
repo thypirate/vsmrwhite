@@ -840,6 +840,29 @@ describe("Room sockets and seats", () => {
     ).toEqual({ type: "error", code: "bad_request" });
   });
 
+  it("closes a pending socket when its error-frame send fails and keeps the cleanup alarm", async () => {
+    const code = freshCode();
+    mockGithub();
+    await createRoom(code, 502);
+    const client = await connectRoom(code);
+
+    await runInDurableObject(roomStub(code), (_instance, state) => {
+      const pending = state.getWebSockets()[0];
+      expect(pending).toBeTruthy();
+      pending!.send = () => {
+        throw new Error("synthetic pending send failure");
+      };
+    });
+
+    client.ws.send(new Uint8Array([1, 2, 3, 4]).buffer);
+    expect((await client.waitForClose()).code).toBe(1011);
+
+    const stored = await readRoom(code);
+    expect(stored.record?.game.seats).toEqual([]);
+    expect(stored.record?.game.cleanupAt).not.toBeNull();
+    expect(stored.alarm).toBe(stored.record?.game.cleanupAt);
+  });
+
   it("closes 4004 and leaves no state when deletion wins during GitHub verification", async () => {
     const code = freshCode();
     let releaseVerification: () => void = () => {};
