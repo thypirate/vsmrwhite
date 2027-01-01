@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
+import type { SnapshotPhase } from "../../../shared/protocol";
 import {
   ABANDON_GRACE_MS,
   GUESS_MS,
+  RESULT_MS,
   VOTING_MS,
+  WRITING_MS,
   createWaitingState,
   handleEvent,
   normalizeGuess,
@@ -68,6 +71,37 @@ function makeWaiting(n: number, language: "pt" | "en" = "en") {
   return { state, ps };
 }
 
+function currentPhase(state: GameState): SnapshotPhase {
+  if (state.status === "waiting") return "waiting";
+  if (state.status === "finished") return "finished";
+  return state.phase ?? "writing";
+}
+
+type StripStamp<T> = T extends { matchId: string }
+  ? Omit<T, "matchId" | "round" | "phase">
+  : T;
+type EventInput = StripStamp<GameEvent>;
+
+/** Add the live match/round/phase stamp that a client would send. */
+function stamped(state: GameState, event: EventInput): GameEvent {
+  switch (event.type) {
+    case "start":
+    case "clue":
+    case "typing":
+    case "startVote":
+    case "vote":
+    case "guess":
+      return {
+        ...event,
+        matchId: state.matchId,
+        round: state.round,
+        phase: currentPhase(state),
+      } as GameEvent;
+    default:
+      return event as GameEvent;
+  }
+}
+
 /** Start as the current host and force the White seat by id. */
 function startWithWhite(
   state: GameState,
@@ -79,7 +113,7 @@ function startWithWhite(
   if (idx < 0) throw new Error("white id not in seats");
   const r = handleEvent(
     state,
-    { type: "start", seatId: host.id, connectionId: host.conn },
+    stamped(state, { type: "start", seatId: host.id, connectionId: host.conn }),
     { now, rng: seq((idx + 0.5) / state.seats.length, 0.37) },
   );
   expect(r.error, `start failed: ${r.error}`).toBeUndefined();
@@ -88,18 +122,23 @@ function startWithWhite(
 
 function send(
   state: GameState,
-  event: GameEvent,
+  event: EventInput,
   now: number,
   rng: Rng = zero,
 ): GameState {
-  const r = handleEvent(state, event, { now, rng });
+  const r = handleEvent(state, stamped(state, event), { now, rng });
   if (r.error) throw new Error(`unexpected ${r.error} for ${event.type}`);
   if (r.abandoned) throw new Error(`unexpected abandonment for ${event.type}`);
   return r.state;
 }
 
-function trySend(state: GameState, event: GameEvent, now: number, rng: Rng = zero) {
-  return handleEvent(state, event, { now, rng });
+function trySend(
+  state: GameState,
+  event: EventInput,
+  now: number,
+  rng: Rng = zero,
+) {
+  return handleEvent(state, stamped(state, event), { now, rng });
 }
 
 /** Jump just past the current phase deadline and settle once. */
@@ -186,7 +225,7 @@ describe("waiting room and start", () => {
     const two = makeWaiting(2);
     const few = handleEvent(
       two.state,
-      { type: "start", seatId: "A", connectionId: two.ps[0].conn },
+      stamped(two.state, { type: "start", seatId: "A", connectionId: two.ps[0].conn }),
       { now: 20_000, rng: zero },
     );
     expect(few.error).toBe("bad_request");
@@ -194,7 +233,7 @@ describe("waiting room and start", () => {
     const { state, ps } = makeWaiting(4);
     const nonHost = handleEvent(
       state,
-      { type: "start", seatId: "B", connectionId: ps[1].conn },
+      stamped(state, { type: "start", seatId: "B", connectionId: ps[1].conn }),
       { now: 20_000, rng: zero },
     );
     expect(nonHost.error).toBe("not_host");
@@ -202,7 +241,7 @@ describe("waiting room and start", () => {
     const started = startWithWhite(state, ps[0], "D");
     const again = handleEvent(
       started,
-      { type: "start", seatId: "A", connectionId: ps[0].conn },
+      stamped(started, { type: "start", seatId: "A", connectionId: ps[0].conn }),
       { now: 21_000, rng: zero },
     );
     expect(again.error).toBe("wrong_phase");
@@ -530,7 +569,12 @@ describe("resolution desk traces", () => {
     s = vote(s, ps[2], "B", 32_000); // C -> B
     const finalVote = handleEvent(
       s,
-      { type: "vote", seatId: "B", connectionId: ps[1].conn, targetId: "C" },
+      stamped(s, {
+        type: "vote",
+        seatId: "B",
+        connectionId: ps[1].conn,
+        targetId: "C",
+      }),
       { now: 33_000, rng: zero },
     ); // B -> C completes the vote and triggers the escape finish
     expect(finalVote.error).toBeUndefined();
@@ -669,7 +713,12 @@ describe("resolution desk traces", () => {
     // A votes C last; the tie is A/C. rng index 1 in [C,A] picks A.
     const tied = handleEvent(
       s,
-      { type: "vote", seatId: "A", connectionId: "conn-A2", targetId: "C" },
+      stamped(s, {
+        type: "vote",
+        seatId: "A",
+        connectionId: "conn-A2",
+        targetId: "C",
+      }),
       { now: 35_000, rng: seq(0.75) },
     );
     expect(tied.error).toBeUndefined();
@@ -735,7 +784,12 @@ describe("resolution desk traces", () => {
 
     const tied = handleEvent(
       s,
-      { type: "vote", seatId: "A", connectionId: "conn-A2", targetId: "C" },
+      stamped(s, {
+        type: "vote",
+        seatId: "A",
+        connectionId: "conn-A2",
+        targetId: "C",
+      }),
       { now: 35_000, rng: seq(0.25) }, // index 0 in [C,A] -> C
     );
     s = tied.state;
@@ -939,6 +993,259 @@ describe("10 player desk trace", () => {
 /* ------------------------------------------------------------------ */
 /* Guess normalization                                                 */
 /* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* Action stamps and stale actions                                     */
+/* ------------------------------------------------------------------ */
+
+describe("action stamps and stale actions", () => {
+  it("rejects a held round-1 vote delivered in round-2 voting", () => {
+    const { state: w, ps } = makeWaiting(4);
+    let s = startWithWhite(w, ps[0], "D");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
+    s = vote(s, ps[0], "C", 31_000); // A -> C, held
+    s = vote(s, ps[2], "B", 32_000); // C -> B; timeout tie picks B
+    s = tickPast(s);
+    expect(s.lastResult?.eliminatedId).toBe("B");
+    s = tickPast(s); // result -> round 2 writing
+    expect(s.phase).toBe("writing");
+    expect(s.round).toBe(2);
+    s = send(
+      s,
+      { type: "startVote", seatId: "A", connectionId: ps[0].conn },
+      s.deadline! - 1_000,
+    );
+    expect(s.phase).toBe("voting");
+    expect(s.ballots).toEqual([]);
+    const deadline = s.deadline!;
+
+    // The held round-1 message still carries its full round-1 stamp.
+    const stale = handleEvent(
+      s,
+      {
+        type: "vote",
+        seatId: "A",
+        connectionId: ps[0].conn,
+        targetId: "C",
+        matchId: "match-1",
+        round: 1,
+        phase: "voting",
+      },
+      { now: deadline - 500, rng: zero },
+    );
+    expect(stale.error).toBe("wrong_phase");
+    expect(stale.state.ballots).toEqual([]);
+    expect(stale.state.phase).toBe("voting");
+
+    const base = {
+      type: "vote" as const,
+      seatId: "A",
+      connectionId: ps[0].conn,
+      targetId: "C",
+    };
+    const wrongMatch = handleEvent(
+      s,
+      { ...base, matchId: "other-match", round: 2, phase: "voting" },
+      { now: deadline - 400, rng: zero },
+    );
+    expect(wrongMatch.error).toBe("wrong_phase");
+    expect(wrongMatch.state.ballots).toEqual([]);
+
+    const wrongPhase = handleEvent(
+      s,
+      { ...base, matchId: "match-1", round: 2, phase: "writing" },
+      { now: deadline - 300, rng: zero },
+    );
+    expect(wrongPhase.error).toBe("wrong_phase");
+    expect(wrongPhase.state.ballots).toEqual([]);
+
+    const current = handleEvent(
+      s,
+      { ...base, matchId: "match-1", round: 2, phase: "voting" },
+      { now: deadline - 200, rng: zero },
+    );
+    expect(current.error).toBeUndefined();
+    expect(current.state.ballots).toHaveLength(1);
+    expect(current.state.ballots[0]).toMatchObject({ voterId: "A", targetId: "C" });
+  });
+
+  it("does not let a guess stamped for voting consume White's try after capture", () => {
+    const { state: w, ps } = makeWaiting(4);
+    let s = startWithWhite(w, ps[0], "D");
+    s = send(s, { type: "startVote", seatId: "A", connectionId: ps[0].conn }, 30_000);
+    s = vote(s, ps[0], "D", 31_000);
+    s = vote(s, ps[1], "D", 32_000);
+    s = vote(s, ps[2], "A", 33_000); // D catches 2 votes; D has not voted
+    const votingDeadline = s.deadline!;
+
+    // Delivered at the voting deadline: time settles into capture (guess).
+    const stale = handleEvent(
+      s,
+      {
+        type: "guess",
+        seatId: "D",
+        connectionId: ps[3].conn,
+        text: "STALE-WRONG-GUESS",
+        matchId: "match-1",
+        round: 1,
+        phase: "voting",
+      },
+      { now: votingDeadline, rng: zero },
+    );
+    expect(stale.error).toBe("guess_not_allowed");
+    expect(stale.state.phase).toBe("guess");
+    expect(stale.state.lastResult?.captured).toBe(true);
+    expect(stale.state.guessUsed).toBe(false);
+    expect(stale.state.status).toBe("playing");
+    expect(stale.state.winner).toBeNull();
+
+    // A guess with a stale match or round during guess is refused too.
+    for (const over of [
+      { matchId: "other-match", round: 1, phase: "guess" as const },
+      { matchId: "match-1", round: 2, phase: "guess" as const },
+      { matchId: "match-1", round: 1, phase: "voting" as const },
+    ]) {
+      const refused = handleEvent(
+        stale.state,
+        {
+          type: "guess",
+          seatId: "D",
+          connectionId: ps[3].conn,
+          text: "STALE-AGAIN",
+          ...over,
+        },
+        { now: votingDeadline + 500, rng: zero },
+      );
+      expect(refused.error).toBe("guess_not_allowed");
+      expect(refused.state.guessUsed).toBe(false);
+      expect(refused.state.phase).toBe("guess");
+    }
+
+    const word = stale.state.word!;
+    const valid = handleEvent(
+      stale.state,
+      {
+        type: "guess",
+        seatId: "D",
+        connectionId: ps[3].conn,
+        text: word,
+        matchId: "match-1",
+        round: 1,
+        phase: "guess",
+      },
+      { now: votingDeadline + 1_000, rng: zero },
+    );
+    expect(valid.error).toBeUndefined();
+    expect(valid.state.status).toBe("finished");
+    expect(valid.state.winner).toBe("mr_white");
+  });
+
+  it("rejects stale start, clue, typing and start-vote stamps, after settling", () => {
+    const waiting = makeWaiting(4);
+    const staleStart = handleEvent(
+      waiting.state,
+      {
+        type: "start",
+        seatId: "A",
+        connectionId: waiting.ps[0].conn,
+        matchId: "other-match",
+        round: 0,
+        phase: "waiting",
+      },
+      { now: 20_000, rng: zero },
+    );
+    expect(staleStart.error).toBe("wrong_phase");
+    expect(staleStart.state.status).toBe("waiting");
+
+    let s = startWithWhite(waiting.state, waiting.ps[0], "D");
+    const staleClue = handleEvent(
+      s,
+      {
+        type: "clue",
+        seatId: "A",
+        connectionId: waiting.ps[0].conn,
+        clueId: "stale-clue",
+        text: "late",
+        matchId: "match-1",
+        round: 1,
+        phase: "voting",
+      },
+      { now: 21_000, rng: zero },
+    );
+    expect(staleClue.error).toBe("wrong_phase");
+    expect(staleClue.state.clues).toEqual([]);
+
+    const staleTyping = handleEvent(
+      s,
+      {
+        type: "typing",
+        seatId: "A",
+        connectionId: waiting.ps[0].conn,
+        active: true,
+        matchId: "match-1",
+        round: 1,
+        phase: "voting",
+      },
+      { now: 21_000, rng: zero },
+    );
+    expect(staleTyping.error).toBe("wrong_phase");
+
+    const staleStartVote = handleEvent(
+      s,
+      {
+        type: "startVote",
+        seatId: "A",
+        connectionId: waiting.ps[0].conn,
+        matchId: "match-1",
+        round: 0,
+        phase: "waiting",
+      },
+      { now: 21_000, rng: zero },
+    );
+    expect(staleStartVote.error).toBe("wrong_phase");
+    expect(staleStartVote.state.phase).toBe("writing");
+
+    // A writing-stamped clue delivered at the writing deadline settles into
+    // voting first, so the now-stale stamp is refused.
+    const atDeadline = handleEvent(
+      s,
+      {
+        type: "clue",
+        seatId: "A",
+        connectionId: waiting.ps[0].conn,
+        clueId: "deadline-clue",
+        text: "too late",
+        matchId: "match-1",
+        round: 1,
+        phase: "writing",
+      },
+      { now: s.deadline!, rng: zero },
+    );
+    expect(atDeadline.error).toBe("wrong_phase");
+    expect(atDeadline.state.phase).toBe("voting");
+    expect(atDeadline.state.clues).toEqual([]);
+  });
+
+  it("still lets a deliberate leave work across a phase transition", () => {
+    const { state, ps } = makeWaiting(3);
+    let s = startWithWhite(state, ps[0], "C");
+    const writingDeadline = s.deadline!;
+
+    const left = handleEvent(
+      s,
+      { type: "leave", seatId: "B", connectionId: ps[1].conn },
+      { now: writingDeadline, rng: zero },
+    );
+    expect(left.error).toBeUndefined();
+    expect(left.state.phase).toBe("voting");
+    expect(left.state.deadline).toBe(writingDeadline + VOTING_MS);
+    const b = left.state.seats.find((x) => x.id === "B");
+    expect(b?.left).toBe(true);
+    expect(b?.connectionId).toBeNull();
+    s = left.state;
+    expect(s.phase).toBe("voting");
+  });
+});
 
 describe("guess normalization", () => {
   it("folds case, accents, hyphens and repeated spaces", () => {

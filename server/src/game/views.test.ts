@@ -4,6 +4,7 @@ import {
   type ClueView,
   type PlayerView,
   type Snapshot,
+  type SnapshotPhase,
   type VoteResultView,
 } from "../../../shared/protocol";
 import {
@@ -173,6 +174,12 @@ const ENGINE_RESULT_WHITE: VoteResolution = {
   at: NOW - 1_000,
   ballots: RESULT_WHITE.ballots.map((b, i) => ({ ...b, at: NOW - 4_000 + i * 500 })),
 };
+
+function currentPhase(state: GameState): SnapshotPhase {
+  if (state.status === "waiting") return "waiting";
+  if (state.status === "finished") return "finished";
+  return state.phase ?? "writing";
+}
 
 function baseState(over: Partial<GameState>): GameState {
   return {
@@ -686,6 +693,9 @@ describe("early guesses from every seat", () => {
             seatId: seat.id,
             connectionId: seat.connectionId ?? "gone",
             text: marker,
+            matchId: fixture.state.matchId,
+            round: fixture.state.round,
+            phase: currentPhase(fixture.state),
           },
           { now: NOW, rng: () => 0 },
         );

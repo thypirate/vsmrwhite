@@ -101,6 +101,18 @@ export interface CreateRoomResponse {
 /* Socket client -> server                                             */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Gameplay actions carry the match, round and expected phase the client
+ * observed. The server checks these after settling due time, so a held
+ * action from an earlier round, match or phase is refused. Auth, leave_room
+ * and sync do not carry a stamp.
+ */
+export interface GameplayStamp {
+  matchId: string;
+  round: number;
+  phase: SnapshotPhase;
+}
+
 export interface AuthClientMessage {
   type: "auth";
   token: string;
@@ -110,33 +122,33 @@ export interface LeaveRoomClientMessage {
   type: "leave_room";
 }
 
-export interface StartGameClientMessage {
+export interface StartGameClientMessage extends GameplayStamp {
   type: "start_game";
 }
 
-export interface ChatClientMessage {
+export interface ChatClientMessage extends GameplayStamp {
   type: "chat";
   message: string;
 }
 
-export interface TypingStartClientMessage {
+export interface TypingStartClientMessage extends GameplayStamp {
   type: "typing_start";
 }
 
-export interface TypingStopClientMessage {
+export interface TypingStopClientMessage extends GameplayStamp {
   type: "typing_stop";
 }
 
-export interface StartVoteClientMessage {
+export interface StartVoteClientMessage extends GameplayStamp {
   type: "start_vote";
 }
 
-export interface VoteClientMessage {
+export interface VoteClientMessage extends GameplayStamp {
   type: "vote";
   targetId: string;
 }
 
-export interface GuessWordClientMessage {
+export interface GuessWordClientMessage extends GameplayStamp {
   type: "guess_word";
   word: string;
 }

@@ -19,6 +19,7 @@ import {
   MIN_PLAYERS_TO_START,
   type ErrorCode,
   type Language,
+  type SnapshotPhase,
   type Winner,
 } from "../../../shared/protocol";
 import { drawWord } from "./words";
@@ -149,30 +150,37 @@ export interface EngineContext {
   rng: Rng;
 }
 
+/** The match, round and expected phase stamped on every gameplay action. */
+export interface ActionStamp {
+  matchId: string;
+  round: number;
+  phase: SnapshotPhase;
+}
+
 export type GameEvent =
   | { type: "addSeat"; connectionId: string; seat: SeatProfile }
-  | { type: "start"; seatId: string; connectionId: string }
+  | { type: "start"; seatId: string; connectionId: string } & ActionStamp
   | {
       type: "clue";
       seatId: string;
       connectionId: string;
       clueId: string;
       text: string;
-    }
+    } & ActionStamp
   | {
       type: "typing";
       seatId: string;
       connectionId: string;
       active: boolean;
-    }
-  | { type: "startVote"; seatId: string; connectionId: string }
+    } & ActionStamp
+  | { type: "startVote"; seatId: string; connectionId: string } & ActionStamp
   | {
       type: "vote";
       seatId: string;
       connectionId: string;
       targetId: string;
-    }
-  | { type: "guess"; seatId: string; connectionId: string; text: string }
+    } & ActionStamp
+  | { type: "guess"; seatId: string; connectionId: string; text: string } & ActionStamp
   | { type: "leave"; seatId: string; connectionId: string }
   | { type: "disconnect"; seatId: string; connectionId: string }
   | { type: "reconnect"; seatId: string; connectionId: string }
@@ -292,6 +300,38 @@ function recomputeHost(state: GameState): void {
     (seat) => seat.alive && seat.connectionId !== null,
   );
   state.hostId = next ? next.id : null;
+}
+
+function currentSnapshotPhase(state: GameState): SnapshotPhase {
+  if (state.status === "waiting") return "waiting";
+  if (state.status === "finished") return "finished";
+  return state.phase ?? "writing";
+}
+
+/**
+ * Reject a gameplay action stamped for another match, round or phase. Called
+ * after due time has been settled. A stale guess gets the same fixed refusal
+ * as any other disallowed guess and never uses up the single try.
+ */
+function stampError(state: GameState, event: GameEvent): ErrorCode | undefined {
+  switch (event.type) {
+    case "start":
+    case "clue":
+    case "typing":
+    case "startVote":
+    case "vote":
+    case "guess":
+      if (
+        event.matchId !== state.matchId ||
+        event.round !== state.round ||
+        event.phase !== currentSnapshotPhase(state)
+      ) {
+        return event.type === "guess" ? "guess_not_allowed" : "wrong_phase";
+      }
+      return undefined;
+    default:
+      return undefined;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -792,34 +832,37 @@ export function handleEvent(
       return { state, abandoned: true };
     }
 
-    switch (event.type) {
-      case "addSeat":
-        error = applyAddSeat(state, event, ctx.now);
-        break;
-      case "start":
-        error = applyStart(state, event, ctx);
-        break;
-      case "clue":
-        error = applyClue(state, event, ctx.now);
-        break;
-      case "typing":
-        error = applyTyping(state, event);
-        break;
-      case "startVote":
-        error = applyStartVote(state, event, ctx.now);
-        break;
-      case "vote":
-        error = applyVote(state, event, ctx);
-        break;
-      case "guess":
-        error = applyGuess(state, event, ctx);
-        break;
-      case "leave":
-        applyLeave(state, event, ctx);
-        break;
-      case "disconnect":
-        applyDisconnect(state, event, ctx.now);
-        break;
+    error = stampError(state, event);
+    if (!error) {
+      switch (event.type) {
+        case "addSeat":
+          error = applyAddSeat(state, event, ctx.now);
+          break;
+        case "start":
+          error = applyStart(state, event, ctx);
+          break;
+        case "clue":
+          error = applyClue(state, event, ctx.now);
+          break;
+        case "typing":
+          error = applyTyping(state, event);
+          break;
+        case "startVote":
+          error = applyStartVote(state, event, ctx.now);
+          break;
+        case "vote":
+          error = applyVote(state, event, ctx);
+          break;
+        case "guess":
+          error = applyGuess(state, event, ctx);
+          break;
+        case "leave":
+          applyLeave(state, event, ctx);
+          break;
+        case "disconnect":
+          applyDisconnect(state, event, ctx.now);
+          break;
+      }
     }
   }
 
