@@ -307,6 +307,71 @@ async function readSendSpy(code: string): Promise<SendSpyEntry[]> {
   );
 }
 
+interface WriteCounts {
+  kvPut: number;
+  setAlarm: number;
+  deleteAlarm: number;
+}
+
+type CountedStorage = DurableObjectStorage & {
+  __mrWhitePutCount?: number;
+  __mrWhiteSetAlarmCount?: number;
+  __mrWhiteDeleteAlarmCount?: number;
+  __mrWhiteWriteSpy?: boolean;
+};
+
+async function installWriteCounter(code: string): Promise<void> {
+  await runInDurableObject(roomStub(code), (_instance, state) => {
+    const storage = state.storage as CountedStorage;
+    if (storage.__mrWhiteWriteSpy) return;
+    storage.__mrWhiteWriteSpy = true;
+    storage.__mrWhitePutCount = 0;
+    storage.__mrWhiteSetAlarmCount = 0;
+    storage.__mrWhiteDeleteAlarmCount = 0;
+
+    const kv = storage.kv as DurableObjectStorage["kv"] & {
+      put: (...args: unknown[]) => Promise<unknown>;
+    };
+    const originalPut = kv.put.bind(kv);
+    kv.put = (...args: unknown[]) => {
+      storage.__mrWhitePutCount! += 1;
+      return originalPut(...args);
+    };
+
+    const originalSetAlarm = storage.setAlarm.bind(storage);
+    storage.setAlarm = ((alarm: Date | number) => {
+      storage.__mrWhiteSetAlarmCount! += 1;
+      return originalSetAlarm(alarm);
+    }) as typeof storage.setAlarm;
+
+    const originalDeleteAlarm = storage.deleteAlarm.bind(storage);
+    storage.deleteAlarm = (() => {
+      storage.__mrWhiteDeleteAlarmCount! += 1;
+      return originalDeleteAlarm();
+    }) as typeof storage.deleteAlarm;
+  });
+}
+
+async function resetWriteCounter(code: string): Promise<void> {
+  await runInDurableObject(roomStub(code), (_instance, state) => {
+    const storage = state.storage as CountedStorage;
+    storage.__mrWhitePutCount = 0;
+    storage.__mrWhiteSetAlarmCount = 0;
+    storage.__mrWhiteDeleteAlarmCount = 0;
+  });
+}
+
+async function readWriteCounts(code: string): Promise<WriteCounts> {
+  return await runInDurableObject(roomStub(code), (_instance, state) => {
+    const storage = state.storage as CountedStorage;
+    return {
+      kvPut: storage.__mrWhitePutCount ?? 0,
+      setAlarm: storage.__mrWhiteSetAlarmCount ?? 0,
+      deleteAlarm: storage.__mrWhiteDeleteAlarmCount ?? 0,
+    };
+  });
+}
+
 async function expectError(
   client: Client,
   frame: unknown,
@@ -1428,6 +1493,88 @@ describe("Room match alarms and delivery", () => {
     expect(stored.record?.game.phase).toBe("voting");
     expect(stored.record?.game.seats).toHaveLength(10);
     expect(stored.record?.game.seats.every((seat) => seat.alive)).toBe(true);
+  });
+
+  it("does not write room state or alarms for transient typing, sync and bad frames", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number] = [1701, 1702, 1703];
+    await createRoom(code, ids[0]);
+    const clients: Record<number, Client> = {};
+    for (const id of ids) clients[id] = await join(code, id);
+    const waiting = await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    send(clients[ids[0]], { type: "start_game", ...stampOf(waiting) });
+    const writing = await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "writing",
+    );
+    const stamp = stampOf(writing);
+    await installWriteCounter(code);
+
+    await resetWriteCounter(code);
+    send(clients[ids[1]], { type: "typing_start", ...stamp });
+    await clients[ids[0]].waitForMessage(
+      (message) => message.type === "typing" && message.userId === "1702",
+    );
+    expect(await readWriteCounts(code)).toEqual({
+      kvPut: 0,
+      setAlarm: 0,
+      deleteAlarm: 0,
+    });
+
+    await resetWriteCounter(code);
+    send(clients[ids[1]], { type: "typing_stop", ...stamp });
+    await clients[ids[0]].waitForMessage(
+      (message) =>
+        message.type === "stop_typing" && message.userId === "1702",
+    );
+    expect(await readWriteCounts(code)).toEqual({
+      kvPut: 0,
+      setAlarm: 0,
+      deleteAlarm: 0,
+    });
+
+    await resetWriteCounter(code);
+    send(clients[ids[1]], { type: "sync" });
+    await waitForSnapshot(
+      clients[ids[1]],
+      (snapshot) => snapshot.phase === "writing",
+    );
+    expect(await readWriteCounts(code)).toEqual({
+      kvPut: 0,
+      setAlarm: 0,
+      deleteAlarm: 0,
+    });
+
+    await resetWriteCounter(code);
+    await expectError(
+      clients[ids[1]],
+      { type: "not_a_real_action", ...stamp },
+      "bad_request",
+    );
+    expect(await readWriteCounts(code)).toEqual({
+      kvPut: 0,
+      setAlarm: 0,
+      deleteAlarm: 0,
+    });
+
+    // A durable clue still writes once after the transient frames.
+    await resetWriteCounter(code);
+    send(clients[ids[1]], {
+      type: "chat",
+      ...stamp,
+      message: "persisted clue",
+    });
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.clues.some((clue) => clue.text === "persisted clue");
+    }, "clue persisted");
+    const clueWrites = await readWriteCounts(code);
+    expect(clueWrites.kvPut).toBe(1);
+    expect(clueWrites.setAlarm).toBe(1);
   });
 });
 

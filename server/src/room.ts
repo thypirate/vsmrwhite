@@ -87,6 +87,7 @@ interface HouseResult {
   record: RoomRecord | null;
   expired: WebSocket[];
   changed: boolean;
+  stateChanged: boolean;
   becameFinished: boolean;
   deleted: boolean;
 }
@@ -365,6 +366,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       now: number,
     ): Promise<HouseResult> {
       const before = viewSignature(record.game);
+      const beforeRecord = JSON.stringify(record);
       const expired = this.expireSockets(now);
 
       const liveConnections = new Set<string>();
@@ -400,6 +402,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       game = tickStep.state;
       record.game = game;
       const changed = viewSignature(game) !== before;
+      const stateChanged = JSON.stringify(record) !== beforeRecord;
       const becameFinished = tickStep.becameFinished === true;
 
       if (tickStep.abandoned) {
@@ -408,6 +411,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
           record: null,
           expired,
           changed: false,
+          stateChanged: false,
           becameFinished: false,
           deleted: true,
         };
@@ -418,6 +422,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
           record: null,
           expired,
           changed: false,
+          stateChanged: false,
           becameFinished: false,
           deleted: true,
         };
@@ -426,6 +431,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         record,
         expired,
         changed,
+        stateChanged,
         becameFinished,
         deleted: false,
       };
@@ -721,7 +727,11 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       }
       const hk = await this.housekeeping(record, now);
       if (!hk.record) return;
-      await this.persist(hk.record, now);
+      // Transient frames must not write. Persist housekeeping only when it
+      // changed durable state or invalidated an attachment/alarm candidate.
+      if (hk.stateChanged || hk.expired.length > 0) {
+        await this.persist(hk.record, now);
+      }
       this.closeExpired(hk.expired);
       await this.deliverStateChanges(hk, hk.record, now);
 
