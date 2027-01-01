@@ -250,6 +250,34 @@ describe("HTTP identity and routes", () => {
     }
   });
 
+  it("keeps the GitHub timeout active until the JSON body is parsed", async () => {
+    const verifier = createGithubVerifier({
+      timeoutMs: 20,
+      fetchImpl: (_input, init) =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                init?.signal?.addEventListener("abort", () => {
+                  controller.error(new Error("body aborted by timeout"));
+                });
+              },
+            }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
+        ),
+    });
+
+    const started = Date.now();
+    await expect(verifier.verify("slow-body-token", env)).rejects.toMatchObject({
+      failure: "unavailable",
+    });
+    expect(Date.now() - started).toBeLessThan(500);
+  }, 1000);
+
   it("rejects missing, malformed and dev credentials on both POSTs with DEV_LOGIN=1", async () => {
     const fetchSpy = vi.fn(async () => githubResponse(1));
     const verifier = createGithubVerifier({ fetchImpl: fetchSpy });

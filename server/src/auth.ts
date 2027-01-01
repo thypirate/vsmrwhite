@@ -74,76 +74,80 @@ export function createGithubVerifier(
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
-      let response: Response;
       try {
-        response = await fetchImpl(GITHUB_USER_URL, {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "User-Agent": "mr-white-server",
-            Accept: "application/vnd.github+json",
-          },
-          redirect: "manual",
-          signal: controller.signal,
-        });
-      } catch {
-        throw new AuthError("unavailable");
+        let response: Response;
+        try {
+          response = await fetchImpl(GITHUB_USER_URL, {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "User-Agent": "mr-white-server",
+              Accept: "application/vnd.github+json",
+            },
+            redirect: "manual",
+            signal: controller.signal,
+          });
+        } catch {
+          throw new AuthError("unavailable");
+        }
+
+        if (response.status === 401) {
+          throw new AuthError("unauthorized");
+        }
+        if (
+          (response.type as string) === "opaqueredirect" ||
+          (response.status >= 300 && response.status < 400)
+        ) {
+          throw new AuthError("unauthorized");
+        }
+        if (
+          response.status === 403 ||
+          response.status === 429 ||
+          response.status >= 500
+        ) {
+          throw new AuthError("unavailable");
+        }
+        if (!response.ok) {
+          throw new AuthError("unauthorized");
+        }
+
+        let body: unknown;
+        try {
+          // Keep the timeout armed through body consumption. Headers arriving
+          // first must not leave an unbounded JSON read.
+          body = await response.json();
+        } catch {
+          throw new AuthError("unavailable");
+        }
+
+        const record =
+          body !== null && typeof body === "object"
+            ? (body as Record<string, unknown>)
+            : null;
+        const id = record?.id;
+        const login = record?.login;
+        const avatar = record?.avatar_url;
+        if (
+          typeof id !== "number" ||
+          !Number.isSafeInteger(id) ||
+          id <= 0 ||
+          typeof login !== "string" ||
+          login.length === 0 ||
+          typeof avatar !== "string"
+        ) {
+          throw new AuthError("unauthorized");
+        }
+
+        const idText = String(id);
+        return {
+          id: idText,
+          githubId: idText,
+          username: login.slice(0, USERNAME_MAX),
+          avatarUrl: avatar.slice(0, AVATAR_MAX),
+        };
       } finally {
         clearTimeout(timer);
       }
-
-      if (response.status === 401) {
-        throw new AuthError("unauthorized");
-      }
-      if (
-        (response.type as string) === "opaqueredirect" ||
-        (response.status >= 300 && response.status < 400)
-      ) {
-        throw new AuthError("unauthorized");
-      }
-      if (
-        response.status === 403 ||
-        response.status === 429 ||
-        response.status >= 500
-      ) {
-        throw new AuthError("unavailable");
-      }
-      if (!response.ok) {
-        throw new AuthError("unauthorized");
-      }
-
-      let body: unknown;
-      try {
-        body = await response.json();
-      } catch {
-        throw new AuthError("unavailable");
-      }
-
-      const record =
-        body !== null && typeof body === "object"
-          ? (body as Record<string, unknown>)
-          : null;
-      const id = record?.id;
-      const login = record?.login;
-      const avatar = record?.avatar_url;
-      if (
-        typeof id !== "number" ||
-        !Number.isSafeInteger(id) ||
-        id <= 0 ||
-        typeof login !== "string" ||
-        login.length === 0 ||
-        typeof avatar !== "string"
-      ) {
-        throw new AuthError("unauthorized");
-      }
-
-      const idText = String(id);
-      return {
-        id: idText,
-        githubId: idText,
-        username: login.slice(0, USERNAME_MAX),
-        avatarUrl: avatar.slice(0, AVATAR_MAX),
-      };
     },
   };
 }
