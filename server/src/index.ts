@@ -113,14 +113,14 @@ export function createWorker(
           );
           if ("response" in auth) return auth.response;
 
-          let leaderboard: LeaderboardEntryDTO[] = [];
+          let leaderboard: LeaderboardEntryDTO[] | null = [];
           try {
             const stub = env.SCOREBOARD.get(
               env.SCOREBOARD.idFromName("global"),
             );
             leaderboard = await stub.leaderboard();
           } catch {
-            leaderboard = [];
+            leaderboard = null;
           }
           return json({ user: auth.user, leaderboard }, 200);
         }

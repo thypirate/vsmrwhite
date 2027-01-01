@@ -81,10 +81,10 @@ export interface HealthResponse {
   ok: true;
 }
 
-/** `POST /v1/session` response. */
+/** `POST /v1/session` response. A null leaderboard means ranking failed and can be retried. */
 export interface SessionResponse {
   user: UserDTO;
-  leaderboard: LeaderboardEntryDTO[];
+  leaderboard: LeaderboardEntryDTO[] | null;
 }
 
 /** `POST /v1/rooms` request body. Language defaults to PT. */

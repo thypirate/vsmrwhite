@@ -144,7 +144,7 @@ describe("HTTP identity and routes", () => {
         username: "player",
         avatarUrl: "https://avatars.example/77.png",
       },
-      leaderboard: [],
+      leaderboard: null,
     });
 
     const entry: LeaderboardEntryDTO = {
