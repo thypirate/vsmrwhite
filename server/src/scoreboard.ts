@@ -78,6 +78,39 @@ export class Scoreboard extends DurableObject<Env> {
     });
   }
 
+  /** Local-only diagnostics used by scripts/bots.mjs. Not routed in prod. */
+  async stats(): Promise<{
+    matches: Array<{ id: string }>;
+    players: Array<{
+      github_id: string;
+      username: string;
+      avatar_url: string;
+      games_played: number;
+      games_won_as_civilian: number;
+      games_won_as_mr_white: number;
+    }>;
+  }> {
+    return {
+      matches: this.ctx.storage.sql
+        .exec("SELECT id FROM matches ORDER BY id")
+        .toArray() as Array<{ id: string }>,
+      players: this.ctx.storage.sql
+        .exec(
+          `SELECT github_id, username, avatar_url, games_played,
+                  games_won_as_civilian, games_won_as_mr_white
+           FROM players ORDER BY github_id`,
+        )
+        .toArray() as Array<{
+        github_id: string;
+        username: string;
+        avatar_url: string;
+        games_played: number;
+        games_won_as_civilian: number;
+        games_won_as_mr_white: number;
+      }>,
+    };
+  }
+
   async leaderboard(): Promise<LeaderboardEntryDTO[]> {
     const rows = this.ctx.storage.sql
       .exec(

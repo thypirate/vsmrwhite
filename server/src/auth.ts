@@ -16,6 +16,8 @@ export interface TokenVerifier {
   verify(token: string, env: Env): Promise<UserDTO>;
 }
 
+export type TokenCandidate = (token: unknown) => token is string;
+
 const GITHUB_USER_URL = "https://api.github.com/user";
 const MAX_TOKEN_LENGTH = 4096;
 const USERNAME_MAX = 64;
@@ -36,13 +38,16 @@ export function isTokenCandidate(token: unknown): token is string {
 }
 
 /** Extract a non-empty Bearer token from the Authorization header. */
-export function bearerToken(request: Request): string | null {
+export function bearerToken(
+  request: Request,
+  acceptToken: TokenCandidate = isTokenCandidate,
+): string | null {
   const header = request.headers.get("Authorization");
   if (!header) return null;
   const match = /^Bearer[ ]+([^\s]+)$/i.exec(header.trim());
   if (!match) return null;
   const token = match[1];
-  return isTokenCandidate(token) ? token : null;
+  return acceptToken(token) ? token : null;
 }
 
 export interface GithubVerifierOptions {

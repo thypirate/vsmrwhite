@@ -10,6 +10,7 @@ import {
 import {
   AuthError,
   isTokenCandidate,
+  type TokenCandidate,
   type TokenVerifier,
 } from "./auth";
 import {
@@ -74,6 +75,12 @@ export interface CreateRoomInput {
 export interface RoomOptions {
   rng?: Rng;
   now?: () => number;
+  /**
+   * Token precheck before the injected verifier runs. Production keeps the
+   * strict default that refuses every `dev:` token. The separate local entry
+   * supplies the only override for bounded fake users.
+   */
+  acceptToken?: TokenCandidate;
 }
 
 interface HouseResult {
@@ -219,6 +226,7 @@ function buildScorePayload(game: GameState): RecordMatchPayload {
 export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = {}) {
   const rng = options.rng ?? secureRng;
   const clock = options.now ?? (() => Date.now());
+  const acceptToken = options.acceptToken ?? isTokenCandidate;
 
   return class Room extends DurableObject<Env> {
     private deleting = false;
@@ -769,7 +777,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         return;
       }
       const token = frame.token;
-      if (!isTokenCandidate(token)) {
+      if (!acceptToken(token)) {
         await this.denyWithHousekeeping(
           ws,
           att,

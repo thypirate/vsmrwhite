@@ -9,6 +9,8 @@ import {
   authErrorResponse,
   githubVerifier,
   bearerToken,
+  isTokenCandidate,
+  type TokenCandidate,
   type TokenVerifier,
 } from "./auth";
 import { createRoomClass } from "./room";
@@ -20,6 +22,8 @@ export { Scoreboard };
 export interface WorkerOptions {
   generateCode?: () => string;
   maxCreateAttempts?: number;
+  /** Local entry only: relax the token shape for its bounded fake verifier. */
+  acceptToken?: TokenCandidate;
 }
 
 const CORS_HEADERS: Record<string, string> = {
@@ -51,11 +55,12 @@ async function verifyRequest(
   request: Request,
   verifier: TokenVerifier,
   env: Env,
+  acceptToken: TokenCandidate,
 ): Promise<
   | { user: NonNullable<Awaited<ReturnType<TokenVerifier["verify"]>>> }
   | { response: Response }
 > {
-  const token = bearerToken(request);
+  const token = bearerToken(request, acceptToken);
   if (!token) {
     return { response: json({ error: "unauthorized" }, 401) };
   }
@@ -77,6 +82,7 @@ export function createWorker(
 ): ExportedHandler<Env> {
   const generateCode = options.generateCode ?? randomRoomCode;
   const maxCreateAttempts = options.maxCreateAttempts ?? 5;
+  const acceptToken = options.acceptToken ?? isTokenCandidate;
 
   return {
     async fetch(request: Request, env: Env): Promise<Response> {
@@ -99,7 +105,12 @@ export function createWorker(
         }
 
         if (request.method === "POST" && url.pathname === "/v1/session") {
-          const auth = await verifyRequest(request, verifier, env);
+          const auth = await verifyRequest(
+            request,
+            verifier,
+            env,
+            acceptToken,
+          );
           if ("response" in auth) return auth.response;
 
           let leaderboard: LeaderboardEntryDTO[] = [];
@@ -115,7 +126,12 @@ export function createWorker(
         }
 
         if (request.method === "POST" && url.pathname === "/v1/rooms") {
-          const auth = await verifyRequest(request, verifier, env);
+          const auth = await verifyRequest(
+            request,
+            verifier,
+            env,
+            acceptToken,
+          );
           if ("response" in auth) return auth.response;
 
           let body: unknown = {};
