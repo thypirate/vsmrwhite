@@ -19,7 +19,7 @@ export default function Login({ onLogin, error, status }: LoginProps) {
           <p className="rules-title">How it works</p>
           <ul className="rules-list">
             <li>Everyone gets the same secret word — except Mr. White</li>
-            <li>Players give clues one by one without exposing the word</li>
+            <li>Players give clues without exposing the word</li>
             <li>Vote to eliminate who you think is Mr. White</li>
             <li>Mr. White wins by guessing the word after being caught!</li>
           </ul>

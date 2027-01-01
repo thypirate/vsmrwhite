@@ -35,6 +35,7 @@ export interface ConnectionCallbacks {
   onStatus?: (status: ConnectionStatus) => void;
   onError?: (code: ErrorCode | "request_failed" | "retry_exhausted") => void;
   onRoomExit?: (reason: StopReason) => void;
+  onRoomRetrying?: (retrying: boolean) => void;
   onTokenCleared?: (reason: "http_unauthorized" | "login_unauthorized") => void;
 }
 
@@ -114,6 +115,7 @@ export class MrWhiteConnection {
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
+  private hasRoomSnapshot = false;
 
   constructor(
     private readonly endpoints: ClientServerEndpoints,
@@ -133,6 +135,7 @@ export class MrWhiteConnection {
     this.token = token;
     this.cancelSocket();
     const generation = ++this.requestGeneration;
+    this.callbacks.onStatus?.("connecting");
     const result = await this.requestJson<SessionResponse>(
       "/v1/session",
       {
@@ -141,10 +144,14 @@ export class MrWhiteConnection {
       },
       generation,
     );
-    if (!this.isCurrentRequest(generation) || !result) return null;
-    if (roomToRejoin && this.desiredRoom === roomToRejoin) {
+    if (!this.isCurrentRequest(generation)) return null;
+    if (roomToRejoin && this.desiredRoom === roomToRejoin && this.token) {
       this.retryIndex = 0;
+      this.hasRoomSnapshot = false;
+      this.callbacks.onRoomRetrying?.(false);
       this.openSocket();
+    } else if (!result) {
+      this.callbacks.onStatus?.("disconnected");
     }
     return result;
   }
@@ -177,6 +184,8 @@ export class MrWhiteConnection {
     this.requestGeneration += 1;
     this.desiredRoom = code;
     this.retryIndex = 0;
+    this.hasRoomSnapshot = false;
+    this.callbacks.onRoomRetrying?.(false);
     this.openSocket();
     return true;
   }
@@ -206,6 +215,7 @@ export class MrWhiteConnection {
     }
     this.desiredRoom = null;
     this.retryIndex = 0;
+    this.callbacks.onRoomRetrying?.(false);
     this.cancelSocket();
     this.requestGeneration += 1;
     this.callbacks.onRoomExit?.("leave");
@@ -215,6 +225,7 @@ export class MrWhiteConnection {
     this.desiredRoom = null;
     this.retryIndex = 0;
     this.token = null;
+    this.callbacks.onRoomRetrying?.(false);
     this.cancelSocket();
     this.requestGeneration += 1;
     this.callbacks.onRoomExit?.("logout");
@@ -312,9 +323,11 @@ export class MrWhiteConnection {
 
       if (message.type === "snapshot") {
         authenticated = true;
+        this.hasRoomSnapshot = true;
         this.retryIndex = 0;
         this.clearHandshakeTimer();
         this.clearSyncTimer();
+        this.callbacks.onRoomRetrying?.(false);
         this.callbacks.onStatus?.("connected");
       } else if (message.type === "error" && !authenticated) {
         this.callbacks.onError?.(message.code);
@@ -345,11 +358,13 @@ export class MrWhiteConnection {
         return;
       }
       this.callbacks.onStatus?.("disconnected");
-      this.scheduleRetry(generation);
+      if (this.scheduleRetry(generation) && !this.hasRoomSnapshot) {
+        this.callbacks.onRoomRetrying?.(true);
+      }
     };
   }
 
-  private scheduleRetry(generation: number): void {
+  private scheduleRetry(generation: number): boolean {
     if (
       !this.token ||
       !this.desiredRoom ||
@@ -359,7 +374,7 @@ export class MrWhiteConnection {
         this.callbacks.onError?.("retry_exhausted");
         this.stopAfterError("exhausted");
       }
-      return;
+      return false;
     }
     const delay = retryDelayMs(
       this.retryIndex,
@@ -376,6 +391,7 @@ export class MrWhiteConnection {
         this.openSocket();
       }
     }, delay);
+    return true;
   }
 
   private stopReasonForClose(code: number): StopReason | null {
@@ -396,6 +412,7 @@ export class MrWhiteConnection {
   private stopAfterError(reason: StopReason): void {
     this.desiredRoom = null;
     this.retryIndex = 0;
+    this.callbacks.onRoomRetrying?.(false);
     this.invalidateSocket();
     this.callbacks.onStatus?.("disconnected");
     this.callbacks.onRoomExit?.(reason);

@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as vscode from "vscode";
 import { GamePanelProvider } from "../../src/GamePanelProvider";
 import {
-  GITHUB_LOGIN_SCOPES,
   getClientServerConfig,
 } from "../../src/serverConfig";
 
@@ -140,13 +139,13 @@ describe("extension login", () => {
     expect(getSession).toHaveBeenNthCalledWith(
       1,
       "github",
-      [...GITHUB_LOGIN_SCOPES],
+      ["read:user"],
       { createIfNone: false },
     );
     expect(getSession).toHaveBeenNthCalledWith(
       2,
       "github",
-      [...GITHUB_LOGIN_SCOPES],
+      ["read:user"],
       { createIfNone: true },
     );
     expect(view.webview.postMessage).toHaveBeenCalledWith({

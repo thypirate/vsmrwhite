@@ -11,7 +11,13 @@ import type {
   Snapshot,
 } from "../../shared/protocol";
 import { MrWhiteConnection } from "./connection";
-import { errorCopy, normalizeRoomCode, snapshotToRoom } from "./lobby";
+import {
+  connectionCopy,
+  errorCopy,
+  exitCopy,
+  normalizeRoomCode,
+  snapshotToRoom,
+} from "./lobby";
 import {
   applyMatchMessage,
   createMatchState,
@@ -51,6 +57,7 @@ export default function App() {
     useState<ConnectionStatus>("disconnected");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [roomRetrying, setRoomRetrying] = useState(false);
   const [language, setLanguage] = useState<Language>("pt");
   const [leaderboard, setLeaderboard] =
     useState<LeaderboardEntry[] | null>([]);
@@ -63,6 +70,7 @@ export default function App() {
     snapshotRef.current = null;
     setMatch(createMatchState());
     setBusy(false);
+    setRoomRetrying(false);
   }, []);
 
   const clearSession = useCallback(() => {
@@ -101,6 +109,10 @@ export default function App() {
       {
         onMessage: applyServerMessage,
         onStatus: setStatus,
+        onRoomRetrying: (retrying) => {
+          setRoomRetrying(retrying);
+          if (retrying) setBusy(true);
+        },
         onError: (code) => {
           setBusy(false);
           setError(errorCopy(code));
@@ -117,13 +129,15 @@ export default function App() {
             reason === "exhausted"
           ) {
             clearRoom();
+            if (reason === "denied") {
+              setError((current) =>
+                current ?? exitCopy(reason),
+              );
+            } else {
+              setError(exitCopy(reason));
+            }
             if (reason !== "logout") {
               setView(tokenRef.current ? "lobby" : "login");
-            }
-            if (reason === "replaced") {
-              setError(
-                "This seat is open in another window. Join again to take it back.",
-              );
             }
           }
         },
@@ -139,7 +153,6 @@ export default function App() {
         typeof message.token === "string"
       ) {
         tokenRef.current = message.token;
-        setStatus("connecting");
         setError(null);
         const session = await connection.login(message.token);
         if (!session || tokenRef.current !== message.token) return;
@@ -147,7 +160,6 @@ export default function App() {
         setLeaderboard(session.leaderboard);
         clearRoom();
         setView("lobby");
-        setStatus("disconnected");
         return;
       }
       if (message.type === "logged_out") {
@@ -274,6 +286,8 @@ export default function App() {
         room={room}
         leaderboard={leaderboard}
         busy={busy}
+        roomRetrying={roomRetrying}
+        connectionNotice={room ? connectionCopy(status) : null}
         error={error}
         language={language}
         onCreateRoom={createRoom}
@@ -294,6 +308,12 @@ export default function App() {
         }}
         onRefreshLeaderboard={refreshSession}
         onLanguageChange={setLanguage}
+        onCancelJoin={() => {
+          connectionRef.current?.leaveRoom();
+          setRoomRetrying(false);
+          setBusy(false);
+          setError(null);
+        }}
       />
     );
   }
@@ -305,6 +325,8 @@ export default function App() {
         room={room}
         snapshot={snapshot}
         match={match}
+        error={error}
+        connectionNotice={connectionCopy(status)}
         onSendMessage={(message) =>
           connectionRef.current?.send({
             type: "chat",
@@ -312,7 +334,7 @@ export default function App() {
             round: snapshot.round,
             phase: snapshot.phase,
             message,
-          })
+          }) ?? false
         }
         onTypingStart={() => sendStamped("typing_start")}
         onTypingStop={() => sendStamped("typing_stop")}
@@ -326,13 +348,13 @@ export default function App() {
           })
         }
         onGuessWord={(word) =>
-          connectionRef.current?.send({
+          (connectionRef.current?.send({
             type: "guess_word",
             matchId: snapshot.matchId,
             round: snapshot.round,
             phase: snapshot.phase,
             word,
-          })
+          }) ?? false)
         }
         onStartVote={() => sendStamped("start_vote")}
         onBackToLobby={() => {
@@ -342,6 +364,12 @@ export default function App() {
           void refreshSession();
         }}
         onSync={sync}
+        onLeave={() => {
+          connectionRef.current?.leaveRoom();
+          clearRoom();
+          setView("lobby");
+          void refreshSession();
+        }}
       />
     );
   }

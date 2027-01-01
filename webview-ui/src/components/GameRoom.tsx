@@ -1,7 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { Snapshot } from "../../../shared/protocol";
+import { CLUE_MAX_LENGTH, type Snapshot } from "../../../shared/protocol";
 import {
+  activeTypingUsers,
+  clueAfterSend,
+  clueText,
   countdownMilliseconds,
+  guessSnapshotAfterSend,
+  shouldAllowGuess,
+  shouldSendTypingStop,
   type MatchState,
 } from "../match";
 import type { Player, Room, User } from "../types";
@@ -12,14 +18,17 @@ interface GameRoomProps {
   room: Room;
   snapshot: Snapshot;
   match: MatchState;
-  onSendMessage: (message: string) => void;
+  error: string | null;
+  connectionNotice: string | null;
+  onSendMessage: (message: string) => boolean;
   onTypingStart: () => void;
   onTypingStop: () => void;
   onVote: (targetId: string) => void;
-  onGuessWord: (word: string) => void;
+  onGuessWord: (word: string) => boolean;
   onStartVote: () => void;
   onBackToLobby: () => void;
   onSync: () => void;
+  onLeave: () => void;
 }
 
 export default function GameRoom({
@@ -27,6 +36,8 @@ export default function GameRoom({
   room,
   snapshot,
   match,
+  error,
+  connectionNotice,
   onSendMessage,
   onTypingStart,
   onTypingStop,
@@ -35,10 +46,12 @@ export default function GameRoom({
   onStartVote,
   onBackToLobby,
   onSync,
+  onLeave,
 }: GameRoomProps) {
   const [input, setInput] = useState("");
   const [guessInput, setGuessInput] = useState("");
-  const [guessSent, setGuessSent] = useState(false);
+  const [submittedGuessSnapshot, setSubmittedGuessSnapshot] =
+    useState<Snapshot | null>(null);
   const [isTyping, setIsTyping] = useState(false);
   const [localNow, setLocalNow] = useState(Date.now());
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(
@@ -102,25 +115,31 @@ export default function GameRoom({
   }, [match.clues.length]);
 
   useEffect(() => {
-    setGuessSent(false);
+    setSubmittedGuessSnapshot(null);
     setInput("");
     setGuessInput("");
   }, [snapshot.matchId, snapshot.round]);
 
   useEffect(() => {
-    if (snapshot.phase === "writing" || !isTyping) return;
+    if (
+      snapshot.phase === "writing" ||
+      !typingActiveRef.current
+    ) {
+      return;
+    }
     if (typingTimer.current) clearTimeout(typingTimer.current);
     typingTimer.current = null;
     typingActiveRef.current = false;
     setIsTyping(false);
-    onTypingStop();
-  }, [isTyping, onTypingStop, snapshot.phase]);
+  }, [snapshot.phase]);
 
   const stopTyping = () => {
     if (!typingActiveRef.current) return;
     typingActiveRef.current = false;
     setIsTyping(false);
-    onTypingStop();
+    if (shouldSendTypingStop(snapshot.phase)) {
+      onTypingStop();
+    }
     if (typingTimer.current) clearTimeout(typingTimer.current);
     typingTimer.current = null;
   };
@@ -139,11 +158,11 @@ export default function GameRoom({
   };
 
   const handleSend = () => {
-    const trimmed = input.trim();
-    if (!trimmed) return;
-    onSendMessage(trimmed);
-    setInput("");
-    stopTyping();
+    const text = clueText(input);
+    if (!text) return;
+    const sent = onSendMessage(text);
+    setInput(clueAfterSend(input, sent));
+    if (sent) stopTyping();
   };
 
   if (match.ending) {
@@ -180,6 +199,14 @@ export default function GameRoom({
     isMrWhite &&
     eliminated?.id === user.id &&
     snapshot.lastResult?.captured === true;
+  const guessAvailable = shouldAllowGuess(
+    snapshot,
+    submittedGuessSnapshot,
+  );
+  const visibleTypingUsers = activeTypingUsers(
+    match,
+    localNow,
+  ).filter((typing) => typing.id !== user.id);
 
   return (
     <div className="game-room">
@@ -194,6 +221,17 @@ export default function GameRoom({
           </span>
         )}
       </div>
+
+      {error && <div className="error-banner">{error}</div>}
+
+      {connectionNotice && (
+        <div className="connection-banner">
+          <span>{connectionNotice}</span>
+          <button className="btn-ghost" onClick={onLeave}>
+            Leave
+          </button>
+        </div>
+      )}
 
       {snapshot.deadline !== null && (
         <div className="countdown" aria-live="polite">
@@ -244,9 +282,7 @@ export default function GameRoom({
           />
         ))}
 
-        {match.typingUsers.filter(
-          (typing) => typing.id !== user.id,
-        ).length > 0 && (
+        {visibleTypingUsers.length > 0 && (
           <div className="typing-indicator">
             <span className="typing-dots">
               <span />
@@ -254,13 +290,10 @@ export default function GameRoom({
               <span />
             </span>
             <span className="typing-label">
-              {match.typingUsers
-                .filter((typing) => typing.id !== user.id)
+              {visibleTypingUsers
                 .map((typing) => typing.username)
                 .join(", ")}{" "}
-              {match.typingUsers.filter(
-                (typing) => typing.id !== user.id,
-              ).length === 1
+              {visibleTypingUsers.length === 1
                 ? "is"
                 : "are"}{" "}
               typing…
@@ -273,7 +306,7 @@ export default function GameRoom({
 
       {caughtWhiteCanGuess && (
         <div className="guess-zone">
-          {guessSent ? (
+          {!guessAvailable ? (
             <p className="hint">Guess submitted — waiting for result…</p>
           ) : (
             <>
@@ -290,8 +323,12 @@ export default function GameRoom({
                       event.key === "Enter" &&
                       guessInput.trim()
                     ) {
-                      setGuessSent(true);
-                      onGuessWord(guessInput.trim());
+                      setSubmittedGuessSnapshot(
+                        guessSnapshotAfterSend(
+                          snapshot,
+                          onGuessWord(guessInput.trim()),
+                        ),
+                      );
                     }
                   }}
                   placeholder="Your guess…"
@@ -301,8 +338,12 @@ export default function GameRoom({
                   className="btn-primary"
                   onClick={() => {
                     if (guessInput.trim()) {
-                      setGuessSent(true);
-                      onGuessWord(guessInput.trim());
+                      setSubmittedGuessSnapshot(
+                        guessSnapshotAfterSend(
+                          snapshot,
+                          onGuessWord(guessInput.trim()),
+                        ),
+                      );
                     }
                   }}
                   disabled={!guessInput.trim()}
@@ -331,6 +372,7 @@ export default function GameRoom({
               className="input"
               value={input}
               onChange={handleInputChange}
+              maxLength={CLUE_MAX_LENGTH}
               onKeyDown={(event) =>
                 event.key === "Enter" && handleSend()
               }
@@ -339,7 +381,7 @@ export default function GameRoom({
             <button
               className="btn-primary"
               onClick={handleSend}
-              disabled={!input.trim() || secondsLeft === 0}
+              disabled={!clueText(input) || secondsLeft === 0}
             >
               Send
             </button>

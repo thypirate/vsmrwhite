@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { Snapshot } from "../../shared/protocol";
 import {
+  connectionCopy,
   errorCopy,
+  exitCopy,
+  joinRetryCopy,
   normalizeRoomCode,
   safeAvatarSource,
   snapshotToRoom,
@@ -39,6 +42,25 @@ const snapshot: Snapshot = {
 };
 
 describe("lobby protocol rules", () => {
+  it("shows fixed reconnect and exit reasons", () => {
+    expect(connectionCopy("disconnected")).toBe(
+      "Connection lost. Reconnecting…",
+    );
+    expect(connectionCopy("connected")).toBeNull();
+    expect(exitCopy("gone")).toBe(
+      "This room is no longer available.",
+    );
+    expect(exitCopy("flooded")).toBe(
+      "The connection sent too many messages. Rejoin when ready.",
+    );
+    expect(exitCopy("denied")).toBe(
+      "The server denied the room connection. You can sign in or try again.",
+    );
+    expect(joinRetryCopy()).toBe(
+      "Could not join. Check the code. Still trying…",
+    );
+  });
+
   it("accepts only a complete six-character room code", () => {
     expect(normalizeRoomCode(" ab c234 ")).toBe("ABC234");
     expect(normalizeRoomCode("abc23")).toBeNull();

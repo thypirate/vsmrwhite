@@ -4,6 +4,10 @@ import {
   type Snapshot,
 } from "../../shared/protocol";
 import type { Room } from "./types";
+import type {
+  ConnectionStatus,
+  StopReason,
+} from "./connection";
 
 export type ClientError =
   | ErrorCode
@@ -50,6 +54,36 @@ export function errorCopy(code: ClientError): string | null {
     default:
       return "The server could not accept that request.";
   }
+}
+
+export function connectionCopy(
+  status: ConnectionStatus,
+): string | null {
+  return status === "connected"
+    ? null
+    : "Connection lost. Reconnecting…";
+}
+
+export function exitCopy(reason: StopReason): string | null {
+  switch (reason) {
+    case "replaced":
+      return "This seat is open in another window. Join again to take it back.";
+    case "denied":
+      return "The server denied the room connection. You can sign in or try again.";
+    case "gone":
+      return "This room is no longer available.";
+    case "flooded":
+      return "The connection sent too many messages. Rejoin when ready.";
+    case "exhausted":
+      return "Could not reconnect. Retry or return to the lobby.";
+    case "leave":
+    case "logout":
+      return null;
+  }
+}
+
+export function joinRetryCopy(): string {
+  return "Could not join. Check the code. Still trying…";
 }
 
 export function safeAvatarSource(url: string, username: string): string {

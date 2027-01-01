@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { User, Room, LeaderboardEntry } from "../types";
-import { normalizeRoomCode } from "../lobby";
+import { joinRetryCopy, normalizeRoomCode } from "../lobby";
 import Avatar from "./Avatar";
 
 interface LobbyProps {
@@ -9,6 +9,8 @@ interface LobbyProps {
   leaderboard: LeaderboardEntry[] | null;
   error: string | null;
   busy: boolean;
+  roomRetrying: boolean;
+  connectionNotice: string | null;
   language: "pt" | "en";
   onCreateRoom: () => void;
   onJoinRoom: (code: string) => void;
@@ -17,6 +19,7 @@ interface LobbyProps {
   onLogout: () => void;
   onLanguageChange: (lang: "pt" | "en") => void;
   onRefreshLeaderboard: () => void;
+  onCancelJoin: () => void;
 }
 
 export default function Lobby({
@@ -25,6 +28,8 @@ export default function Lobby({
   leaderboard,
   error,
   busy,
+  roomRetrying,
+  connectionNotice,
   language,
   onCreateRoom,
   onJoinRoom,
@@ -33,6 +38,7 @@ export default function Lobby({
   onLogout,
   onLanguageChange,
   onRefreshLeaderboard,
+  onCancelJoin,
 }: LobbyProps) {
   const [joinCode, setJoinCode] = useState("");
   const isHost = room?.hostId === user.id;
@@ -56,12 +62,37 @@ export default function Lobby({
         >
           {language === "pt" ? "PT" : "EN"}
         </button>
+        <button
+          className="btn-ghost"
+          onClick={onRefreshLeaderboard}
+          disabled={busy}
+        >
+          Refresh
+        </button>
         <button className="btn-ghost" onClick={onLogout}>
           Sign out
         </button>
       </header>
 
       {error && <div className="error-banner">{error}</div>}
+
+      {roomRetrying && (
+        <div className="connection-banner">
+          <span>{joinRetryCopy()}</span>
+          <button className="btn-ghost" onClick={onCancelJoin}>
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {room && connectionNotice && (
+        <div className="connection-banner">
+          <span>{connectionNotice}</span>
+          <button className="btn-ghost" onClick={onLeaveRoom}>
+            Leave
+          </button>
+        </div>
+      )}
 
       {!room ? (
         <>

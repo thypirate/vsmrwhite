@@ -4,10 +4,12 @@ import type {
   ServerMessage,
   Snapshot,
 } from "../../shared/protocol";
+import { CLUE_MAX_LENGTH as MAX_CLUE_LENGTH } from "../../shared/protocol";
 
 export interface TypingUser {
   id: string;
   username: string;
+  lastSeenAt: number;
 }
 
 export interface MatchState {
@@ -59,18 +61,17 @@ export function applyMatchMessage(
         clues: mergeClues(state.clues, [message.message]),
       };
     case "typing":
-      if (
-        state.typingUsers.some(
-          (player) => player.id === message.userId,
-        )
-      ) {
-        return state;
-      }
       return {
         ...state,
         typingUsers: [
-          ...state.typingUsers,
-          { id: message.userId, username: message.username },
+          ...state.typingUsers.filter(
+            (player) => player.id !== message.userId,
+          ),
+          {
+            id: message.userId,
+            username: message.username,
+            lastSeenAt: receivedAt,
+          },
         ],
       };
     case "stop_typing":
@@ -102,6 +103,51 @@ export function countdownMilliseconds(
   return Math.max(
     0,
     deadline - (localNow + state.serverOffsetMs),
+  );
+}
+
+export function activeTypingUsers(
+  state: MatchState,
+  now = Date.now(),
+): TypingUser[] {
+  return state.typingUsers.filter(
+    (player) => now - player.lastSeenAt < 10_000,
+  );
+}
+
+export function shouldSendTypingStop(
+  phase: Snapshot["phase"],
+): boolean {
+  return phase === "writing";
+}
+
+export function clueText(value: string): string | null {
+  const text = value.trim();
+  if (!text || text.length > MAX_CLUE_LENGTH) return null;
+  return text;
+}
+
+export function clueAfterSend(
+  draft: string,
+  sent: boolean,
+): string {
+  return sent ? "" : draft;
+}
+
+export function guessSnapshotAfterSend(
+  snapshot: Snapshot,
+  sent: boolean,
+): Snapshot | null {
+  return sent ? snapshot : null;
+}
+
+export function shouldAllowGuess(
+  snapshot: Snapshot,
+  submittedSnapshot: Snapshot | null,
+): boolean {
+  return (
+    snapshot.phase === "guess" &&
+    submittedSnapshot !== snapshot
   );
 }
 

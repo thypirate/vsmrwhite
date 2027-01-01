@@ -82,6 +82,7 @@ function harness() {
     errors: vi.fn(),
     exits: vi.fn(),
     tokenCleared: vi.fn(),
+    roomRetrying: vi.fn(),
   };
   const fetch =
     vi.fn<(input: string, init: RequestInit) => Promise<Response>>(
@@ -95,6 +96,7 @@ function harness() {
       onError: events.errors,
       onRoomExit: events.exits,
       onTokenCleared: events.tokenCleared,
+      onRoomRetrying: events.roomRetrying,
     },
     {
       createSocket: (url) => {
@@ -131,6 +133,37 @@ function harness() {
 }
 
 describe("HTTP transport", () => {
+  it("reports current login progress and returns the button to idle", async () => {
+    const h = harness();
+    const response = deferred<Response>();
+    h.fetch.mockImplementationOnce(() => response.promise);
+
+    const login = h.connection.login("token");
+    expect(h.events.statuses).toHaveBeenCalledWith("connecting");
+    response.resolve(jsonResponse({ error: "internal" }, 503));
+    await expect(login).resolves.toBeNull();
+    expect(h.events.statuses).toHaveBeenLastCalledWith("disconnected");
+  });
+
+  it("does not let an old login end a newer login state", async () => {
+    const h = harness();
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    h.fetch
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+
+    const oldLogin = h.connection.login("old");
+    const newLogin = h.connection.login("new");
+    first.resolve(jsonResponse({ error: "internal" }, 503));
+    await expect(oldLogin).resolves.toBeNull();
+    expect(h.events.statuses).toHaveBeenCalledTimes(2);
+    expect(h.events.statuses).not.toHaveBeenLastCalledWith("disconnected");
+
+    second.resolve(jsonResponse(session));
+    await expect(newLogin).resolves.toEqual(session);
+  });
+
   it("sends the token only in Authorization to the fixed origin", async () => {
     const h = harness();
     const marker = "synthetic-token-marker";
@@ -228,9 +261,53 @@ describe("HTTP transport", () => {
     expect(h.sockets[0].close).toHaveBeenCalledOnce();
     expect(h.events.tokenCleared).toHaveBeenCalledWith("http_unauthorized");
   });
+
+  it("rejoins with a new token even when session refresh fails", async () => {
+    const h = harness();
+    await h.connection.login("old-token");
+    h.connection.connectRoom("ABCDEF");
+    h.fetch.mockResolvedValueOnce(jsonResponse({ error: "internal" }, 503));
+
+    await expect(h.connection.login("new-token")).resolves.toBeNull();
+
+    expect(h.sockets).toHaveLength(2);
+    expect(h.sockets[0].close).toHaveBeenCalledOnce();
+    h.sockets[1].open();
+    expect(JSON.parse(h.sockets[1].sent[0])).toEqual({
+      type: "auth",
+      token: "new-token",
+    });
+    expect(h.events.tokenCleared).not.toHaveBeenCalled();
+  });
 });
 
 describe("WebSocket generations", () => {
+  it("keeps the token out of the fixed socket URL and host", async () => {
+    const h = harness();
+    const token = "synthetic-socket-token-marker";
+    await h.connection.login(token);
+    h.connection.connectRoom("ABCDEF");
+
+    const url = new URL(h.sockets[0].url);
+    expect(url.origin).toBe(endpoints.wsOrigin);
+    expect(url.pathname).toBe("/v1/rooms/ABCDEF/ws");
+    expect(url.search).toBe("?v=1");
+    expect(url.href).not.toContain(token);
+  });
+
+  it("offers cancel after the first failed room attempt", async () => {
+    const h = harness();
+    await h.connection.login("token");
+    h.connection.connectRoom("ABCDEF");
+    h.sockets[0].closeFromServer(1006);
+
+    expect(h.events.roomRetrying).toHaveBeenCalledWith(true);
+    h.connection.leaveRoom();
+    expect(h.events.roomRetrying).toHaveBeenLastCalledWith(false);
+    h.runTimers();
+    expect(h.sockets).toHaveLength(1);
+  });
+
   it("reconnects if a sync has no server response", async () => {
     const h = harness();
     await h.connection.login("token");
@@ -352,13 +429,17 @@ describe("WebSocket generations", () => {
     old.message({ type: "error", code: "unauthorized" });
     old.closeFromServer(1011);
     old.onerror?.();
-    h.runTimers();
 
     expect(h.sockets).toHaveLength(2);
     expect(h.events.tokenCleared).not.toHaveBeenCalled();
     expect(h.events.messages).not.toHaveBeenCalled();
     expect(old.sent).toHaveLength(1);
     expect(current.sent).toHaveLength(0);
+    expect(current.close).not.toHaveBeenCalled();
+    expect(h.connection.send({ type: "sync" })).toBe(true);
+    expect([...h.timers.values()]).toEqual([
+      expect.objectContaining({ delay: 10_000 }),
+    ]);
   });
 
   it("bounds handshakes and schedules retry only from close", async () => {
@@ -486,5 +567,40 @@ describe("WebSocket generations", () => {
     expect(h.timers).toHaveLength(0);
     expect(h.events.errors).toHaveBeenCalledWith("retry_exhausted");
     expect(h.events.exits).toHaveBeenCalledWith("exhausted");
+  });
+
+  it("resets the retry count after a snapshot", async () => {
+    const h = harness();
+    await h.connection.login("token");
+    h.connection.connectRoom("ABCDEF");
+    h.sockets[0].closeFromServer(1013);
+    expect([...h.timers.values()][0].delay).toBe(1_000);
+    h.runTimers();
+
+    const reconnected = h.sockets[1];
+    reconnected.message({
+      type: "snapshot",
+      serverTime: 1_000,
+      matchId: "match-1",
+      code: "ABC234",
+      language: "pt",
+      status: "playing",
+      phase: "writing",
+      round: 1,
+      deadline: 41_000,
+      hostId: "user-1",
+      maxPlayers: 10,
+      roster: [],
+      clues: [],
+      lastResult: null,
+      myVote: null,
+      myRole: "civilian",
+      word: "island",
+      whiteId: null,
+      winner: null,
+    });
+    reconnected.closeFromServer(1011);
+
+    expect([...h.timers.values()][0].delay).toBe(1_000);
   });
 });

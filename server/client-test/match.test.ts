@@ -7,8 +7,14 @@ import type {
 } from "../../shared/protocol";
 import {
   applyMatchMessage,
+  activeTypingUsers,
+  clueAfterSend,
+  clueText,
   createMatchState,
   countdownMilliseconds,
+  guessSnapshotAfterSend,
+  shouldAllowGuess,
+  shouldSendTypingStop,
 } from "../../webview-ui/src/match";
 
 function snapshot(
@@ -70,6 +76,60 @@ function clue(id: string, text: string): ChatMessageEvent {
 }
 
 describe("server-owned match state", () => {
+  it("keeps a failed guess available and allows a retry on a new snapshot", () => {
+    const guessSnapshot = snapshot({
+      phase: "guess",
+      deadline: 90_000,
+      lastResult: {
+        round: 1,
+        eliminatedId: "player-1",
+        captured: true,
+        ballots: [],
+      },
+      myRole: "mr_white",
+    });
+    const failed = guessSnapshotAfterSend(guessSnapshot, false);
+    expect(shouldAllowGuess(guessSnapshot, failed)).toBe(true);
+
+    const sent = guessSnapshotAfterSend(guessSnapshot, true);
+    expect(shouldAllowGuess(guessSnapshot, sent)).toBe(false);
+    expect(
+      shouldAllowGuess(
+        snapshot({ ...guessSnapshot, serverTime: 61_000 }),
+        sent,
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps a clue draft after a failed send and limits its text", () => {
+    expect(clueAfterSend(" clue draft ", false)).toBe(" clue draft ");
+    expect(clueAfterSend(" clue draft ", true)).toBe("");
+    expect(clueText(` ${"a".repeat(500)} `)).toHaveLength(500);
+    expect(clueText("x".repeat(501))).toBeNull();
+  });
+
+  it("does not send typing_stop after writing has ended", () => {
+    expect(shouldSendTypingStop("writing")).toBe(true);
+    expect(shouldSendTypingStop("voting")).toBe(false);
+    expect(shouldSendTypingStop("result")).toBe(false);
+  });
+
+  it("expires typing names locally after ten seconds", () => {
+    const state = applyMatchMessage(
+      createMatchState(),
+      snapshot(),
+      1_000,
+    );
+    const typing = applyMatchMessage(
+      state,
+      { type: "typing", userId: "player-2", username: "other" },
+      2_000,
+    );
+
+    expect(activeTypingUsers(typing, 11_999)).toHaveLength(1);
+    expect(activeTypingUsers(typing, 12_000)).toEqual([]);
+  });
+
   it("uses the server deadline and clock offset for the countdown", () => {
     const state = applyMatchMessage(
       createMatchState(),
@@ -137,6 +197,56 @@ describe("server-owned match state", () => {
       id: "clue-1",
       text: "<img src=x onerror=alert(1)>",
       username: "<script>player</script>",
+    });
+  });
+
+  it("deduplicates repeated chat_message events", () => {
+    const started = applyMatchMessage(
+      createMatchState(),
+      snapshot(),
+      1_000,
+    );
+    const first = applyMatchMessage(
+      started,
+      clue("clue-1", "same clue"),
+      1_100,
+    );
+    const repeated = applyMatchMessage(
+      first,
+      clue("clue-1", "same clue"),
+      1_200,
+    );
+
+    expect(repeated.clues).toHaveLength(1);
+  });
+
+  it("builds an ending from a finished snapshot alone", () => {
+    const state = applyMatchMessage(
+      createMatchState(),
+      snapshot({
+        status: "finished",
+        phase: "finished",
+        deadline: null,
+        round: 3,
+        winner: "civilians",
+        word: "island",
+        whiteId: "player-2",
+        lastResult: {
+          round: 3,
+          eliminatedId: "player-2",
+          captured: true,
+          ballots: [],
+        },
+      }),
+      1_000,
+    );
+
+    expect(state.ending).toMatchObject({
+      matchId: "match-1",
+      winner: "civilians",
+      word: "island",
+      whiteId: "player-2",
+      round: 3,
     });
   });
 
