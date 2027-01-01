@@ -4,6 +4,7 @@ import {
   type ErrorCode,
   type Language,
   type ServerMessage,
+  type SnapshotPhase,
   type UserDTO,
 } from "../../shared/protocol";
 import {
@@ -13,7 +14,6 @@ import {
 } from "./auth";
 import {
   createWaitingState,
-  EMPTY_TTL_MS,
   handleEvent,
   tick,
   type GameEvent,
@@ -21,7 +21,14 @@ import {
   type Rng,
   type StepResult,
 } from "./game/engine";
-import { buildError } from "./game/views";
+import {
+  buildClueEvent,
+  buildError,
+  buildGameEnd,
+  buildStopTypingEvent,
+  buildTypingEvent,
+  snapshotFor,
+} from "./game/views";
 
 export interface RoomRecord {
   game: GameState;
@@ -31,6 +38,7 @@ export interface RoomRecord {
 
 export const STATE_KEY = "state";
 export const AUTH_TIMEOUT_MS = 10_000;
+export const SCORE_RETRY_MS = 60_000;
 export const MAX_FRAME_BYTES = 4096;
 export const RATE_LIMIT_FRAMES = 20;
 export const RATE_WINDOW_MS = 5000;
@@ -65,6 +73,36 @@ export interface RoomOptions {
   now?: () => number;
 }
 
+interface HouseResult {
+  record: RoomRecord | null;
+  expired: WebSocket[];
+  changed: boolean;
+  becameFinished: boolean;
+  deleted: boolean;
+}
+
+interface SeatSocket {
+  ws: WebSocket;
+  att: SocketAttachment;
+  seatId: string;
+  connectionId: string;
+}
+
+interface ActionStamp {
+  matchId: string;
+  round: number;
+  phase: SnapshotPhase;
+}
+
+const VALID_PHASES: ReadonlySet<string> = new Set([
+  "waiting",
+  "writing",
+  "voting",
+  "result",
+  "guess",
+  "finished",
+]);
+
 function secureRng(): number {
   const buffer = new Uint32Array(1);
   crypto.getRandomValues(buffer);
@@ -84,6 +122,29 @@ function parseFrame(raw: string): Record<string, unknown> | null {
   }
 }
 
+function parseStamp(frame: Record<string, unknown>): ActionStamp | null {
+  const matchId = frame.matchId;
+  const round = frame.round;
+  const phase = frame.phase;
+  if (
+    typeof matchId !== "string" ||
+    matchId.length === 0 ||
+    matchId.length > 128
+  ) {
+    return null;
+  }
+  if (
+    typeof round !== "number" ||
+    !Number.isInteger(round) ||
+    round < 0 ||
+    round > 1_000_000
+  ) {
+    return null;
+  }
+  if (typeof phase !== "string" || !VALID_PHASES.has(phase)) return null;
+  return { matchId, round, phase: phase as SnapshotPhase };
+}
+
 function byteLength(value: string): number {
   return new TextEncoder().encode(value).length;
 }
@@ -98,11 +159,38 @@ function closeSocket(ws: WebSocket, code: number, reason: string): void {
 }
 
 function validCloseCode(code: number): boolean {
-  return (
-    code >= 1000 &&
-    code < 5000 &&
-    ![1004, 1005, 1006, 1015].includes(code)
-  );
+  return code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code);
+}
+
+/** Publicly visible state signature; used to decide if a snapshot is due. */
+function viewSignature(game: GameState): string {
+  const result = game.lastResult;
+  return JSON.stringify({
+    status: game.status,
+    phase: game.phase,
+    round: game.round,
+    deadline: game.deadline,
+    hostId: game.hostId,
+    winner: game.winner,
+    whiteId: game.whiteId,
+    lastResult: result
+      ? [
+          result.round,
+          result.eliminatedId,
+          result.captured,
+          result.reason,
+          result.ballots.length,
+        ]
+      : null,
+    seats: game.seats.map((seat) => [
+      seat.id,
+      seat.username,
+      seat.avatarUrl,
+      seat.alive,
+      seat.left,
+      seat.connectionId,
+    ]),
+  });
 }
 
 export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = {}) {
@@ -165,43 +253,59 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       if (game.cleanupAt === null || now < game.cleanupAt) return false;
       if (game.status === "waiting") return game.seats.length === 0;
       if (game.status === "finished") {
-        return game.scoreRetryAt === null;
+        return (
+          game.scoreRetryAt === null &&
+          !game.seats.some((seat) => seat.connectionId !== null)
+        );
       }
       return false;
     }
 
     private async deleteRoom(): Promise<void> {
+      if (this.deleting) return;
       this.deleting = true;
-      for (const { ws, att } of this.sockets()) {
-        att.authDue = null;
-        att.pending = false;
-        att.expired = true;
-        att.userId = null;
-        this.saveAttachment(ws, att);
-        closeSocket(ws, CLOSE_CODE.gone, "gone");
+      try {
+        for (const ws of this.ctx.getWebSockets()) {
+          const att = this.attachment(ws);
+          if (att) {
+            att.authDue = null;
+            att.pending = false;
+            att.expired = true;
+            att.userId = null;
+            this.saveAttachment(ws, att);
+          }
+          closeSocket(ws, CLOSE_CODE.gone, "gone");
+        }
+        await this.ctx.storage.deleteAll();
+      } finally {
+        this.deleting = false;
       }
-      await this.ctx.storage.deleteAll();
     }
 
+    /**
+     * Choose the earliest active deadline across pending sockets and the
+     * stored room state. Cleanup for a finished room stays inactive until its
+     * result has been acknowledged by the Scoreboard.
+     */
     private nextAlarm(record: RoomRecord, _now: number): number | null {
       const candidates: number[] = [];
       for (const { ws, att } of this.sockets()) {
         if (ws.readyState !== 1) continue;
-        if (
-          !att.expired &&
-          att.userId === null &&
-          att.authDue !== null
-        ) {
+        if (!att.expired && att.userId === null && att.authDue !== null) {
           candidates.push(att.authDue);
         }
       }
       const game = record.game;
-      if (game.cleanupAt !== null) {
-        if (game.status === "waiting") {
-          candidates.push(game.cleanupAt);
-        } else if (game.status === "finished" && game.scoreRetryAt === null) {
+      if (game.status === "waiting") {
+        if (game.seats.length === 0 && game.cleanupAt !== null) {
           candidates.push(game.cleanupAt);
         }
+      } else if (game.status === "playing") {
+        if (game.abandonAt !== null) candidates.push(game.abandonAt);
+        else if (game.deadline !== null) candidates.push(game.deadline);
+      } else if (game.status === "finished") {
+        if (game.scoreRetryAt !== null) candidates.push(game.scoreRetryAt);
+        else if (game.cleanupAt !== null) candidates.push(game.cleanupAt);
       }
       if (candidates.length === 0) return null;
       return Math.min(...candidates);
@@ -223,12 +327,13 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
 
     /**
      * Run every due check: expire pending sockets, reconcile missing sockets
-     * with a disconnect each, tick once, and delete expired empty rooms.
+     * with one disconnect each, tick once, and delete expired empty rooms.
      */
     private async housekeeping(
       record: RoomRecord,
       now: number,
-    ): Promise<{ record: RoomRecord | null; expired: WebSocket[] }> {
+    ): Promise<HouseResult> {
+      const before = viewSignature(record.game);
       const expired = this.expireSockets(now);
 
       const liveConnections = new Set<string>();
@@ -247,19 +352,14 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       let game = record.game;
       const missing = game.seats.filter(
         (seat) =>
-          seat.connectionId !== null &&
-          !liveConnections.has(seat.connectionId),
+          seat.connectionId !== null && !liveConnections.has(seat.connectionId),
       );
       for (const seat of missing) {
         const connectionId = seat.connectionId;
         if (connectionId === null) continue;
         const step = handleEvent(
           game,
-          {
-            type: "disconnect",
-            seatId: seat.id,
-            connectionId,
-          },
+          { type: "disconnect", seatId: seat.id, connectionId },
           { now, rng },
         );
         game = step.state;
@@ -268,20 +368,60 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       const tickStep: StepResult = tick(game, now, rng);
       game = tickStep.state;
       record.game = game;
+      const changed = viewSignature(game) !== before;
+      const becameFinished = tickStep.becameFinished === true;
 
       if (tickStep.abandoned) {
         await this.deleteRoom();
-        return { record: null, expired };
+        return {
+          record: null,
+          expired,
+          changed: false,
+          becameFinished: false,
+          deleted: true,
+        };
       }
       if (this.shouldDelete(game, now)) {
         await this.deleteRoom();
-        return { record: null, expired };
+        return {
+          record: null,
+          expired,
+          changed: false,
+          becameFinished: false,
+          deleted: true,
+        };
       }
-      return { record, expired };
+      return {
+        record,
+        expired,
+        changed,
+        becameFinished,
+        deleted: false,
+      };
     }
 
     private closeExpired(expired: WebSocket[]): void {
       for (const ws of expired) closeSocket(ws, CLOSE_CODE.denied, "denied");
+    }
+
+    /** Every socket currently bound to a seat for the current match. */
+    private currentSeatSockets(record: RoomRecord): SeatSocket[] {
+      const game = record.game;
+      const result: SeatSocket[] = [];
+      for (const { ws, att } of this.sockets()) {
+        if (ws.readyState !== 1) continue;
+        if (att.expired || att.authDue !== null || att.userId === null) continue;
+        if (att.matchId !== game.matchId) continue;
+        const seat = game.seats.find((candidate) => candidate.id === att.userId);
+        if (!seat || seat.connectionId !== att.connectionId) continue;
+        result.push({
+          ws,
+          att,
+          seatId: seat.id,
+          connectionId: att.connectionId,
+        });
+      }
+      return result;
     }
 
     private send(ws: WebSocket, message: ServerMessage): boolean {
@@ -290,7 +430,123 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         ws.send(JSON.stringify(message));
         return true;
       } catch {
+        const att = this.attachment(ws);
+        if (att) {
+          att.authDue = null;
+          att.pending = false;
+          att.expired = true;
+          this.saveAttachment(ws, att);
+        }
         return false;
+      }
+    }
+
+    private async reconcileFailedSockets(failed: WebSocket[]): Promise<void> {
+      if (failed.length === 0) return;
+      for (const ws of failed) {
+        const att = this.attachment(ws);
+        if (att) {
+          att.authDue = null;
+          att.pending = false;
+          att.expired = true;
+          this.saveAttachment(ws, att);
+        }
+      }
+      const current = this.readRecord();
+      if (!current) return;
+      const now = clock();
+      const hk = await this.housekeeping(current, now);
+      if (!hk.record) return;
+      await this.persist(hk.record, now);
+      this.closeExpired(hk.expired);
+      await this.deliverStateChanges(hk, hk.record, now);
+    }
+
+    private async deliverSnapshots(record: RoomRecord, now: number): Promise<void> {
+      const failed: WebSocket[] = [];
+      for (const target of this.currentSeatSockets(record)) {
+        const snapshot = snapshotFor(
+          record.game,
+          { seatId: target.seatId, connectionId: target.connectionId },
+          now,
+        );
+        if (!snapshot) continue;
+        if (!this.send(target.ws, snapshot)) failed.push(target.ws);
+      }
+      if (failed.length > 0) await this.reconcileFailedSockets(failed);
+    }
+
+    private async deliverGameEnd(record: RoomRecord, _now: number): Promise<void> {
+      if (
+        record.game.status !== "finished" ||
+        record.game.winner === null ||
+        record.game.word === null ||
+        record.game.whiteId === null ||
+        record.game.lastResult === null
+      ) {
+        return;
+      }
+      let message;
+      try {
+        message = buildGameEnd(record.game);
+      } catch {
+        return;
+      }
+      const failed: WebSocket[] = [];
+      for (const target of this.currentSeatSockets(record)) {
+        if (!this.send(target.ws, message)) failed.push(target.ws);
+      }
+      if (failed.length > 0) await this.reconcileFailedSockets(failed);
+    }
+
+    private async deliverStateChanges(
+      hk: HouseResult,
+      record: RoomRecord,
+      now: number,
+    ): Promise<void> {
+      if (hk.becameFinished) {
+        await this.deliverGameEnd(record, now);
+      } else if (hk.changed) {
+        await this.deliverSnapshots(record, now);
+      }
+    }
+
+    private async broadcastClue(
+      record: RoomRecord,
+      clueId: string,
+      now: number,
+    ): Promise<void> {
+      const clue = record.game.clues.find((item) => item.id === clueId);
+      if (!clue) return;
+      const message = buildClueEvent(record.game, clue);
+      const failed: WebSocket[] = [];
+      for (const target of this.currentSeatSockets(record)) {
+        if (!this.send(target.ws, message)) failed.push(target.ws);
+      }
+      if (failed.length > 0) await this.reconcileFailedSockets(failed);
+    }
+
+    private async broadcastTyping(
+      record: RoomRecord,
+      seatId: string,
+      active: boolean,
+    ): Promise<void> {
+      const message = active
+        ? buildTypingEvent(record.game, seatId)
+        : buildStopTypingEvent(seatId);
+      if (!message) return;
+      const failed: WebSocket[] = [];
+      for (const target of this.currentSeatSockets(record)) {
+        if (!this.send(target.ws, message)) failed.push(target.ws);
+      }
+      if (failed.length > 0) await this.reconcileFailedSockets(failed);
+    }
+
+    private async sendError(ws: WebSocket, code: ErrorCode): Promise<void> {
+      if (this.send(ws, buildError(code))) return;
+      const att = this.attachment(ws);
+      if (att && att.userId !== null) {
+        await this.reconcileFailedSockets([ws]);
       }
     }
 
@@ -321,6 +577,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       if (!result.record) return;
       await this.persist(result.record, now);
       this.closeExpired(result.expired);
+      await this.deliverStateChanges(result, result.record, now);
       this.deny(ws, errorCode, closeCode);
     }
 
@@ -348,9 +605,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       if (!record) {
         return new Response(null, { status: 404 });
       }
-      if (
-        request.headers.get("Upgrade")?.toLowerCase() !== "websocket"
-      ) {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return new Response(null, { status: 400 });
       }
 
@@ -378,6 +633,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       this.saveAttachment(server, att);
       await this.persist(record, now);
       this.closeExpired(result.expired);
+      await this.deliverStateChanges(result, record, now);
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -414,21 +670,28 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         closeSocket(ws, CLOSE_CODE.gone, "gone");
         return;
       }
-      const result = await this.housekeeping(record, now);
-      if (!result.record) return;
-      record = result.record;
-      await this.persist(record, now);
-      this.closeExpired(result.expired);
+      const hk = await this.housekeeping(record, now);
+      if (!hk.record) return;
+      await this.persist(hk.record, now);
+      this.closeExpired(hk.expired);
+      await this.deliverStateChanges(hk, hk.record, now);
+
+      const fresh = this.readRecord();
+      if (!fresh) {
+        closeSocket(ws, CLOSE_CODE.gone, "gone");
+        return;
+      }
+      record = fresh;
 
       const att = this.attachment(ws);
       if (!att || ws.readyState !== 1 || att.expired) return;
 
       if (typeof message !== "string") {
-        this.send(ws, buildError("bad_request"));
+        await this.sendError(ws, "bad_request");
         return;
       }
       if (byteLength(message) > MAX_FRAME_BYTES) {
-        this.send(ws, buildError("bad_request"));
+        await this.sendError(ws, "bad_request");
         return;
       }
       const frame = parseFrame(message);
@@ -449,8 +712,11 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       ) {
         return;
       }
-
-      await this.handleAuthenticated(ws, att, frame, record, now);
+      if (!frame) {
+        await this.sendError(ws, "bad_request");
+        return;
+      }
+      await this.handleAuthenticated(ws, att, frame, record, clock());
     }
 
     private async handleUnauthenticated(
@@ -557,6 +823,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         }
         await this.persist(current, afterNow);
         this.closeExpired(hk.expired);
+        await this.deliverStateChanges(hk, current, afterNow);
         if (ws.readyState === 1) {
           if (failure === "retryable" && attemptValid) {
             this.deny(ws, "internal", RETRYABLE_CLOSE_CODE);
@@ -572,15 +839,12 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       );
       let event: GameEvent;
       if (current.game.status === "waiting") {
-        if (
-          current.creatorId !== null &&
-          current.creatorId !== user.id
-        ) {
+        if (current.creatorId !== null && current.creatorId !== user.id) {
           await this.finishAuthRejection(
             ws,
             currentAtt,
             current,
-            hk.expired,
+            hk,
             afterNow,
             "forbidden",
             CLOSE_CODE.denied,
@@ -610,7 +874,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
             ws,
             currentAtt,
             current,
-            hk.expired,
+            hk,
             afterNow,
             "forbidden",
             CLOSE_CODE.denied,
@@ -634,11 +898,12 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         return;
       }
       if (step.error) {
+        current.game = step.state;
         await this.finishAuthRejection(
           ws,
           currentAtt,
           current,
-          hk.expired,
+          hk,
           afterNow,
           step.error,
           CLOSE_CODE.denied,
@@ -670,9 +935,19 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
             oldAtt.connectionId === oldConnectionId &&
             oldAtt.matchId === matchId
           ) {
+            oldAtt.authDue = null;
+            oldAtt.pending = false;
+            oldAtt.expired = true;
+            this.saveAttachment(oldWs, oldAtt);
             closeSocket(oldWs, REPLACED_CLOSE_CODE, "replaced");
           }
         }
+      }
+
+      if (hk.becameFinished || step.becameFinished) {
+        await this.deliverGameEnd(current, afterNow);
+      } else {
+        await this.deliverSnapshots(current, afterNow);
       }
     }
 
@@ -680,7 +955,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       ws: WebSocket,
       att: SocketAttachment | null,
       record: RoomRecord,
-      expired: WebSocket[],
+      hk: HouseResult,
       now: number,
       errorCode: ErrorCode,
       closeCode: number,
@@ -692,7 +967,8 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         this.saveAttachment(ws, att);
       }
       await this.persist(record, now);
-      this.closeExpired(expired);
+      this.closeExpired(hk.expired);
+      await this.deliverStateChanges(hk, record, now);
       if (ws.readyState === 1) {
         this.deny(ws, errorCode, closeCode);
       }
@@ -701,14 +977,17 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
     private async handleAuthenticated(
       ws: WebSocket,
       att: SocketAttachment,
-      frame: Record<string, unknown> | null,
+      frame: Record<string, unknown>,
       record: RoomRecord,
       now: number,
     ): Promise<void> {
-      if (!frame || typeof frame.type !== "string") {
-        this.send(ws, buildError("bad_request"));
+      if (typeof frame.type !== "string") {
+        await this.sendError(ws, "bad_request");
         return;
       }
+      const seatId = att.userId;
+      if (seatId === null) return;
+
       if (frame.type === "auth") {
         await this.denyWithHousekeeping(
           ws,
@@ -719,9 +998,21 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         );
         return;
       }
+
+      if (frame.type === "sync") {
+        const snapshot = snapshotFor(
+          record.game,
+          { seatId, connectionId: att.connectionId },
+          now,
+        );
+        if (snapshot && !this.send(ws, snapshot)) {
+          await this.reconcileFailedSockets([ws]);
+        }
+        return;
+      }
+
       if (frame.type === "leave_room") {
-        const seatId = att.userId;
-        if (seatId === null) return;
+        const before = viewSignature(record.game);
         const step = handleEvent(
           record.game,
           { type: "leave", seatId, connectionId: att.connectionId },
@@ -736,12 +1027,176 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         att.pending = false;
         att.expired = true;
         this.saveAttachment(ws, att);
-        await this.persist(record, now);
+        const changed = viewSignature(record.game) !== before;
+        if (changed || step.becameFinished) {
+          await this.persist(record, now);
+        }
+        if (step.becameFinished) {
+          await this.deliverGameEnd(record, now);
+        } else if (changed) {
+          await this.deliverSnapshots(record, now);
+        }
         closeSocket(ws, 1000, "left");
         return;
       }
-      // Gameplay actions and sync are wired in the next step.
-      this.send(ws, buildError("bad_request"));
+
+      if (
+        frame.type !== "start_game" &&
+        frame.type !== "chat" &&
+        frame.type !== "typing_start" &&
+        frame.type !== "typing_stop" &&
+        frame.type !== "start_vote" &&
+        frame.type !== "vote" &&
+        frame.type !== "guess_word"
+      ) {
+        await this.sendError(ws, "bad_request");
+        return;
+      }
+
+      const stamp = parseStamp(frame);
+      if (!stamp) {
+        await this.sendError(ws, "bad_request");
+        return;
+      }
+
+      let event: GameEvent;
+      let clueId: string | null = null;
+      let typingActive: boolean | null = null;
+      switch (frame.type) {
+        case "start_game":
+          event = {
+            type: "start",
+            seatId,
+            connectionId: att.connectionId,
+            ...stamp,
+          };
+          break;
+        case "chat":
+          if (typeof frame.message !== "string") {
+            await this.sendError(ws, "bad_request");
+            return;
+          }
+          clueId = crypto.randomUUID();
+          event = {
+            type: "clue",
+            seatId,
+            connectionId: att.connectionId,
+            clueId,
+            text: frame.message,
+            ...stamp,
+          };
+          break;
+        case "typing_start":
+          typingActive = true;
+          event = {
+            type: "typing",
+            seatId,
+            connectionId: att.connectionId,
+            active: true,
+            ...stamp,
+          };
+          break;
+        case "typing_stop":
+          typingActive = false;
+          event = {
+            type: "typing",
+            seatId,
+            connectionId: att.connectionId,
+            active: false,
+            ...stamp,
+          };
+          break;
+        case "start_vote":
+          event = {
+            type: "startVote",
+            seatId,
+            connectionId: att.connectionId,
+            ...stamp,
+          };
+          break;
+        case "vote":
+          if (typeof frame.targetId !== "string") {
+            await this.sendError(ws, "bad_request");
+            return;
+          }
+          event = {
+            type: "vote",
+            seatId,
+            connectionId: att.connectionId,
+            targetId: frame.targetId,
+            ...stamp,
+          };
+          break;
+        case "guess_word":
+          if (typeof frame.word !== "string") {
+            await this.sendError(ws, "bad_request");
+            return;
+          }
+          event = {
+            type: "guess",
+            seatId,
+            connectionId: att.connectionId,
+            text: frame.word,
+            ...stamp,
+          };
+          break;
+        default:
+          await this.sendError(ws, "bad_request");
+          return;
+      }
+
+      const before = viewSignature(record.game);
+      const actionNow = clock();
+      const step = handleEvent(record.game, event, { now: actionNow, rng });
+      if (step.abandoned) {
+        await this.deleteRoom();
+        return;
+      }
+      if (step.error) {
+        record.game = step.state;
+        const changed = viewSignature(record.game) !== before;
+        if (changed) {
+          await this.persist(record, actionNow);
+          if (step.becameFinished) {
+            await this.deliverGameEnd(record, actionNow);
+          } else {
+            await this.deliverSnapshots(record, actionNow);
+          }
+        }
+        await this.sendError(ws, step.error);
+        return;
+      }
+
+      record.game = step.state;
+      const changed = viewSignature(record.game) !== before;
+      const durable =
+        frame.type === "chat" ||
+        frame.type === "vote" ||
+        frame.type === "start_game" ||
+        frame.type === "start_vote" ||
+        frame.type === "guess_word";
+      const snapshotAction =
+        frame.type === "start_game" ||
+        frame.type === "start_vote" ||
+        frame.type === "vote";
+
+      if (durable || changed) {
+        await this.persist(record, actionNow);
+      }
+
+      if (step.becameFinished) {
+        await this.deliverGameEnd(record, actionNow);
+        return;
+      }
+
+      if (snapshotAction || changed) {
+        await this.deliverSnapshots(record, actionNow);
+      }
+      if (frame.type === "chat" && clueId !== null) {
+        await this.broadcastClue(record, clueId, actionNow);
+      } else if (frame.type === "typing_start" || frame.type === "typing_stop") {
+        await this.broadcastTyping(record, seatId, typingActive === true);
+      }
     }
 
     async webSocketClose(
@@ -765,6 +1220,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         if (result.record) {
           await this.persist(result.record, now);
           this.closeExpired(result.expired);
+          await this.deliverStateChanges(result, result.record, now);
         }
       }
       try {
@@ -791,6 +1247,7 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       if (!result.record) return;
       await this.persist(result.record, now);
       this.closeExpired(result.expired);
+      await this.deliverStateChanges(result, result.record, now);
       closeSocket(ws, 1011, "error");
     }
 
@@ -799,10 +1256,27 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       const record = this.readRecord();
       if (!record) return;
       const now = clock();
-      const result = await this.housekeeping(record, now);
-      if (!result.record) return;
-      await this.persist(result.record, now);
-      this.closeExpired(result.expired);
+      const hk = await this.housekeeping(record, now);
+      if (!hk.record) return;
+      const current = hk.record;
+
+      const scoreDue =
+        current.game.status === "finished" &&
+        current.game.scoreRetryAt !== null &&
+        now >= current.game.scoreRetryAt;
+
+      if (!scoreDue) {
+        await this.persist(current, now);
+        this.closeExpired(hk.expired);
+        await this.deliverStateChanges(hk, current, now);
+        return;
+      }
+
+      // Reserve the next score attempt before any future external call.
+      current.game.scoreRetryAt = now + SCORE_RETRY_MS;
+      await this.persist(current, now);
+      this.closeExpired(hk.expired);
+      await this.deliverStateChanges(hk, current, now);
     }
   };
 }

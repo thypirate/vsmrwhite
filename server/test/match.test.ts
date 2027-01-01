@@ -1,0 +1,1205 @@
+import { env, exports } from "cloudflare:workers";
+import {
+  evictDurableObject,
+  runDurableObjectAlarm,
+  runInDurableObject,
+} from "cloudflare:test";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  CLOSE_CODE,
+  type ErrorMessage,
+  type GameEndMessage,
+  type ServerMessage,
+  type Snapshot,
+  type UserDTO,
+} from "../../shared/protocol";
+import type { GameState } from "../src/game/engine";
+import {
+  type RoomRecord,
+  type SocketAttachment,
+  STATE_KEY,
+} from "../src/room";
+
+const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+let counter = 4200;
+
+function freshCode(): string {
+  let n = counter++;
+  let code = "MT";
+  for (let i = 0; i < 4; i += 1) {
+    code += ALPHABET[n % ALPHABET.length];
+    n = Math.floor(n / ALPHABET.length);
+  }
+  return code;
+}
+
+function user(id: number): UserDTO {
+  return {
+    id: String(id),
+    githubId: String(id),
+    username: `user${id}`,
+    avatarUrl: `https://avatars.example/${id}.png`,
+  };
+}
+
+function githubJson(id: number): Response {
+  return new Response(
+    JSON.stringify({
+      id,
+      login: `user${id}`,
+      avatar_url: `https://avatars.example/${id}.png`,
+    }),
+    { status: 200, headers: { "Content-Type": "application/json" } },
+  );
+}
+
+function mockGithub(): void {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const token = (headers.Authorization ?? "").replace(/^Bearer /, "");
+      const match = /^tok-(\d+)$/.exec(token);
+      return githubJson(match ? Number(match[1]) : 1);
+    }),
+  );
+}
+
+interface Client {
+  ws: WebSocket;
+  messages: ServerMessage[];
+  close: { code: number; reason: string } | null;
+  waitForMessage(
+    predicate?: (message: ServerMessage) => boolean,
+  ): Promise<ServerMessage>;
+  waitForClose(): Promise<{ code: number; reason: string }>;
+}
+
+const clients: Client[] = [];
+
+async function connectRoom(code: string): Promise<Client> {
+  const response = await exports.default.fetch(
+    new Request(`https://worker.test/v1/rooms/${code}/ws?v=1`, {
+      headers: { Upgrade: "websocket" },
+    }),
+  );
+  expect(response.status).toBe(101);
+  const ws = response.webSocket;
+  expect(ws).toBeTruthy();
+  const messages: ServerMessage[] = [];
+  const client: Client = {
+    ws: ws!,
+    messages,
+    close: null,
+    async waitForMessage(predicate = () => true) {
+      return await until(
+        () => messages.find(predicate),
+        "server message",
+      );
+    },
+    async waitForClose() {
+      return await until(() => client.close, "socket close");
+    },
+  };
+  ws!.addEventListener("message", (event) => {
+    messages.push(JSON.parse(String((event as MessageEvent).data)));
+  });
+  ws!.addEventListener("close", (event) => {
+    const closeEvent = event as CloseEvent;
+    client.close = { code: closeEvent.code, reason: closeEvent.reason };
+  });
+  ws!.accept();
+  clients.push(client);
+  return client;
+}
+
+function send(client: Client, frame: unknown): void {
+  const text = typeof frame === "string" ? frame : JSON.stringify(frame);
+  client.ws.send(text);
+}
+
+function auth(client: Client, token: string): void {
+  send(client, { type: "auth", token });
+}
+
+async function until<T>(
+  check: () => T | false | null | undefined | Promise<T | false | null | undefined>,
+  label: string,
+  timeoutMs = 4000,
+): Promise<T> {
+  const start = Date.now();
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() - start > timeoutMs) {
+      throw new Error(`Timed out waiting for ${label}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function roomStub(code: string) {
+  return env.ROOM.get(env.ROOM.idFromName(code));
+}
+
+function scoreboardStub() {
+  return env.SCOREBOARD.get(env.SCOREBOARD.idFromName("global"));
+}
+
+async function createRoom(code: string, creatorId: number): Promise<void> {
+  const result = await roomStub(code).create({
+    code,
+    creator: user(creatorId),
+    language: "en",
+  });
+  expect(result).toEqual({ created: true });
+}
+
+async function readRoom(code: string): Promise<{
+  record: RoomRecord | undefined;
+  alarm: number | null;
+  keys: string[];
+}> {
+  return await runInDurableObject(roomStub(code), async (_instance, state) => ({
+    record: state.storage.kv.get<RoomRecord>(STATE_KEY),
+    alarm: await state.storage.getAlarm(),
+    keys: Array.from(state.storage.kv.list()).map(([key]) => key),
+  }));
+}
+
+async function readAttachments(
+  code: string,
+): Promise<Array<{ readyState: number; att: SocketAttachment }>> {
+  return await runInDurableObject(roomStub(code), (_instance, state) =>
+    state.getWebSockets().map((ws) => ({
+      readyState: ws.readyState,
+      att: ws.deserializeAttachment() as SocketAttachment,
+    })),
+  );
+}
+
+async function patchAttachments(
+  code: string,
+  predicate: (att: SocketAttachment) => boolean,
+  patch: Partial<SocketAttachment>,
+): Promise<void> {
+  await runInDurableObject(roomStub(code), (_instance, state) => {
+    for (const ws of state.getWebSockets()) {
+      const att = ws.deserializeAttachment() as SocketAttachment | null;
+      if (att && predicate(att)) {
+        ws.serializeAttachment({ ...att, ...patch });
+      }
+    }
+  });
+}
+
+async function patchGame(
+  code: string,
+  mutate: (game: GameState, record: RoomRecord) => void,
+): Promise<void> {
+  await runInDurableObject(roomStub(code), (_instance, state) => {
+    const record = state.storage.kv.get<RoomRecord>(STATE_KEY);
+    if (!record) throw new Error("test room state missing");
+    mutate(record.game, record);
+    state.storage.kv.put(STATE_KEY, record);
+  });
+}
+
+async function join(code: string, id: number): Promise<Client> {
+  const client = await connectRoom(code);
+  auth(client, `tok-${id}`);
+  await until(async () => {
+    const { record } = await readRoom(code);
+    return record?.game.seats.find(
+      (seat) => seat.id === String(id) && seat.connectionId !== null,
+    );
+  }, `seat ${id}`);
+  return client;
+}
+
+async function waitForSnapshot(
+  client: Client,
+  predicate: (snapshot: Snapshot) => boolean = () => true,
+): Promise<Snapshot> {
+  return await until(() => {
+    for (let i = client.messages.length - 1; i >= 0; i -= 1) {
+      const message = client.messages[i];
+      if (message.type === "snapshot" && predicate(message)) return message;
+    }
+    return undefined;
+  }, "snapshot");
+}
+
+function clear(...targets: Client[]): void {
+  for (const client of targets) client.messages.length = 0;
+}
+
+function stampOf(snapshot: Snapshot): {
+  matchId: string;
+  round: number;
+  phase: Snapshot["phase"];
+} {
+  return {
+    matchId: snapshot.matchId,
+    round: snapshot.round,
+    phase: snapshot.phase,
+  };
+}
+
+async function waitBallots(code: string, count: number): Promise<void> {
+  await until(async () => {
+    const { record } = await readRoom(code);
+    return record?.game.ballots.length === count;
+  }, `${count} ballots`);
+}
+
+async function expectError(
+  client: Client,
+  frame: unknown,
+  code: string,
+): Promise<void> {
+  const before = client.messages.filter((m) => m.type === "error").length;
+  send(client, frame);
+  await until(
+    () => client.messages.filter((m) => m.type === "error").length > before,
+    `error ${code}`,
+  );
+  const errors = client.messages.filter(
+    (m): m is ErrorMessage => m.type === "error",
+  );
+  expect(errors[errors.length - 1]).toEqual({ type: "error", code });
+}
+
+async function scoreboardPlayerRows(ids: number[]): Promise<unknown[]> {
+  return await runInDurableObject(scoreboardStub(), (_instance, state) => {
+    const placeholders = ids.map(() => "?").join(", ");
+    return state.storage.sql
+      .exec(
+        `SELECT github_id FROM players WHERE github_id IN (${placeholders})`,
+        ...ids.map((id) => String(id)),
+      )
+      .toArray();
+  });
+}
+
+afterEach(async () => {
+  for (const client of clients) {
+    try {
+      if (
+        client.ws.readyState === WebSocket.OPEN ||
+        client.ws.readyState === WebSocket.CONNECTING
+      ) {
+        client.ws.close(1000, "test done");
+      }
+    } catch {
+      // already closed
+    }
+  }
+  clients.length = 0;
+  vi.unstubAllGlobals();
+});
+
+describe("Room match alarms and delivery", () => {
+  it("keeps the earliest pending-login or phase deadline and re-arms after an early alarm", async () => {
+    const code = freshCode();
+    mockGithub();
+    await createRoom(code, 401);
+    const host = await join(code, 401);
+    const second = await join(code, 402);
+    const third = await join(code, 403);
+    const waiting = await waitForSnapshot(
+      host,
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    clear(host, second, third);
+    send(host, { type: "start_game", ...stampOf(waiting) });
+    await waitForSnapshot(third, (s) => s.phase === "writing");
+
+    const futureDeadline = Date.now() + 1500;
+    await patchGame(code, (game) => {
+      game.deadline = futureDeadline;
+    });
+
+    const pending = await connectRoom(code);
+    const attached = await readAttachments(code);
+    const pendingAtt = attached.find((entry) => entry.att.userId === null)?.att;
+    expect(pendingAtt).toBeTruthy();
+    expect(pendingAtt!.authDue!).toBeGreaterThan(futureDeadline);
+
+    let stored = await readRoom(code);
+    expect(stored.record?.game.phase).toBe("writing");
+    expect(stored.alarm).toBe(futureDeadline);
+
+    // Running the scheduled alarm early changes nothing and restores the
+    // same earliest deadline.
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    stored = await readRoom(code);
+    expect(stored.record?.game.phase).toBe("writing");
+    expect(stored.alarm).toBe(futureDeadline);
+    expect(pending.close).toBeNull();
+
+    // The phase deadline is now due and wins over the still-pending login.
+    await patchGame(code, (game) => {
+      game.deadline = Date.now() - 10;
+    });
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    stored = await readRoom(code);
+    expect(stored.record?.game.phase).toBe("voting");
+    expect(stored.record?.game.round).toBe(1);
+    expect(stored.record?.game.deadline).toBeGreaterThan(Date.now());
+    expect(stored.alarm).toBe(pendingAtt!.authDue);
+
+    // Then the pending login expires and the remaining phase deadline is
+    // re-armed on its own.
+    await patchAttachments(
+      code,
+      (att) => att.connectionId === pendingAtt!.connectionId,
+      { authDue: Date.now() - 1 },
+    );
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    expect((await pending.waitForClose()).code).toBe(CLOSE_CODE.denied);
+    stored = await readRoom(code);
+    expect(stored.record?.game.phase).toBe("voting");
+    expect(stored.alarm).toBe(stored.record?.game.deadline);
+  });
+
+  it("advances writing, voting and result on one alarm each and re-arms the next deadline", async () => {
+    const code = freshCode();
+    mockGithub();
+    await createRoom(code, 411);
+    const ids = [411, 412, 413, 414];
+    const joined: Record<number, Client> = {};
+    for (const id of ids) joined[id] = await join(code, id);
+    const waiting = await waitForSnapshot(
+      joined[411],
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    for (const id of ids) clear(joined[id]);
+    send(joined[411], { type: "start_game", ...stampOf(waiting) });
+    const writingSnapshots: Record<number, Snapshot> = {};
+    for (const id of ids) {
+      writingSnapshots[id] = await waitForSnapshot(
+        joined[id],
+        (s) => s.phase === "writing" && s.round === 1,
+      );
+    }
+    const matchId = writingSnapshots[411].matchId;
+
+    // Writing deadline: 40 s phase transitions to voting.
+    await patchGame(code, (game) => {
+      game.deadline = Date.now() - 10;
+    });
+    for (const id of ids) clear(joined[id]);
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    for (const id of ids) {
+      const snapshot = await waitForSnapshot(
+        joined[id],
+        (s) => s.phase === "voting" && s.round === 1,
+      );
+      expect(snapshot.deadline).toBeGreaterThan(Date.now());
+    }
+    let stored = await readRoom(code);
+    expect(stored.record?.game.phase).toBe("voting");
+    expect(stored.record?.game.deadline).toBeGreaterThan(Date.now());
+    expect(stored.alarm).toBe(stored.record?.game.deadline);
+
+    // Three living voters vote out a known civilian; the target still owes
+    // a vote, so the early-resolution rule leaves voting open until the
+    // alarm resolves at the deadline.
+    const whiteId = stored.record!.game.whiteId!;
+    const target = stored.record!.game.seats.find(
+      (seat) => seat.id !== whiteId,
+    )!.id;
+    const voters = stored.record!.game.seats
+      .map((seat) => seat.id)
+      .filter((id) => id !== target);
+    const votingStamp = { matchId, round: 1, phase: "voting" as const };
+    let ballots = 0;
+    for (const voterId of voters) {
+      clear(joined[Number(voterId)]);
+      send(joined[Number(voterId)], {
+        type: "vote",
+        ...votingStamp,
+        targetId: target,
+      });
+      ballots += 1;
+      await waitBallots(code, ballots);
+    }
+    stored = await readRoom(code);
+    expect(stored.record?.game.phase).toBe("voting");
+    expect(stored.record?.game.ballots).toHaveLength(3);
+    expect(stored.record?.game.lastResult).toBeNull();
+
+    await patchGame(code, (game) => {
+      game.deadline = Date.now() - 10;
+    });
+    for (const id of ids) clear(joined[id]);
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    for (const id of ids) {
+      const snapshot = await waitForSnapshot(
+        joined[id],
+        (s) => s.phase === "result" && s.round === 1,
+      );
+      expect(snapshot.lastResult?.eliminatedId).toBe(target);
+      expect(snapshot.lastResult?.captured).toBe(false);
+      expect(snapshot.lastResult?.ballots).toHaveLength(3);
+    }
+    stored = await readRoom(code);
+    expect(stored.record?.game.phase).toBe("result");
+    expect(stored.record?.game.abandonAt).toBeNull();
+    expect(stored.record?.game.deadline).toBeGreaterThan(Date.now());
+    expect(stored.alarm).toBe(stored.record?.game.deadline);
+
+    // Result phase: 6 s later round 2 starts with the same word and roles.
+    const word = stored.record!.game.word;
+    await patchGame(code, (game) => {
+      game.deadline = Date.now() - 10;
+    });
+    for (const id of ids) clear(joined[id]);
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    for (const id of ids) {
+      const snapshot = await waitForSnapshot(
+        joined[id],
+        (s) => s.phase === "writing" && s.round === 2,
+      );
+      expect(snapshot.word).not.toBeUndefined();
+    }
+    stored = await readRoom(code);
+    expect(stored.record?.game.phase).toBe("writing");
+    expect(stored.record?.game.round).toBe(2);
+    expect(stored.record?.game.word).toBe(word);
+    expect(stored.record?.game.whiteId).toBe(whiteId);
+    expect(stored.record?.game.lastResult).toBeNull();
+    expect(stored.record?.game.deadline).toBeGreaterThan(Date.now());
+    expect(stored.alarm).toBe(stored.record?.game.deadline);
+  });
+
+  it("plays a full three-player match with private snapshots, chat, typing, votes, guess and one game_end per seat", async () => {
+    const code = freshCode();
+    mockGithub();
+    await createRoom(code, 421);
+    const host = await join(code, 421);
+    const second = await join(code, 422);
+    const third = await join(code, 423);
+    const byId: Record<number, Client> = { 421: host, 422: second, 423: third };
+    const waiting = await waitForSnapshot(
+      host,
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    clear(host, second, third);
+    send(host, { type: "start_game", ...stampOf(waiting) });
+
+    const writing: Record<number, Snapshot> = {};
+    for (const id of [421, 422, 423]) {
+      writing[id] = await waitForSnapshot(
+        byId[id],
+        (s) => s.phase === "writing" && s.round === 1,
+      );
+    }
+    const matchId = writing[421].matchId;
+    const writingStamp = { matchId, round: 1, phase: "writing" as const };
+    expect(writing[421].status).toBe("playing");
+    expect(writing[421].deadline).toBeGreaterThan(Date.now());
+    expect(writing[421].roster).toHaveLength(3);
+    expect(writing[421].maxPlayers).toBe(10);
+    for (const id of [421, 422, 423]) {
+      expect(writing[id].whiteId).toBeNull();
+      expect(writing[id].myRole).not.toBeNull();
+    }
+    const whiteEntry = Object.entries(writing).find(
+      ([, snapshot]) => snapshot.myRole === "mr_white",
+    );
+    expect(whiteEntry).toBeTruthy();
+    const whiteId = whiteEntry![0];
+    const whiteClient = byId[Number(whiteId)];
+    const civilianEntries = Object.entries(writing).filter(
+      ([, snapshot]) => snapshot.myRole === "civilian",
+    );
+    expect(civilianEntries).toHaveLength(2);
+    const word = civilianEntries[0][1].word;
+    expect(typeof word).toBe("string");
+    expect(word!.length).toBeGreaterThan(0);
+    expect(civilianEntries[1][1].word).toBe(word);
+    expect(whiteEntry![1].word).toBeNull();
+    expect(JSON.stringify(whiteEntry![1])).not.toContain(word!);
+
+    // Malformed shapes and stamps are rejected with fixed errors before
+    // the engine; a valid stale stamp reaches the engine's wrong_phase.
+    clear(second);
+    const beforeErrors = second.messages.length;
+    await expectError(second, { type: "chat", message: "missing" }, "bad_request");
+    await expectError(
+      second,
+      { type: "chat", message: "bad-round", ...writingStamp, round: "1" },
+      "bad_request",
+    );
+    await expectError(
+      second,
+      { type: "chat", message: "bad-round", ...writingStamp, round: 1.5 },
+      "bad_request",
+    );
+    await expectError(
+      second,
+      { type: "chat", message: "bad-phase", ...writingStamp, phase: "nope" },
+      "bad_request",
+    );
+    await expectError(
+      second,
+      { type: "chat", message: "stale", ...writingStamp, phase: "waiting" },
+      "wrong_phase",
+    );
+    await expectError(
+      second,
+      { type: "vote", ...writingStamp },
+      "bad_request",
+    );
+    await expectError(
+      second,
+      { type: "guess_word", ...writingStamp },
+      "bad_request",
+    );
+    await expectError(second, { type: "unknown_action" }, "bad_request");
+    const marker = "SYNTHETIC-GUESS-MARKER-7788";
+    await expectError(
+      second,
+      { type: "guess_word", ...writingStamp, word: marker },
+      "guess_not_allowed",
+    );
+    expect(JSON.stringify(second.messages.slice(beforeErrors))).not.toContain(
+      marker,
+    );
+    expect(JSON.stringify(second.messages)).not.toContain("tok-");
+    expect(JSON.stringify(second.messages)).not.toContain(word!);
+    expect(JSON.stringify(second.messages)).not.toContain(whiteId);
+    expect((await readRoom(code)).record?.game.clues).toEqual([]);
+
+    // Clue chat is attributed by the server, trimmed and broadcast.
+    clear(host, second, third);
+    send(second, { type: "chat", ...writingStamp, message: "  clue-one  " });
+    for (const id of [421, 422, 423]) {
+      const event = await byId[id].waitForMessage(
+        (m) => m.type === "chat_message" && m.message.text === "clue-one",
+      );
+      expect(event).toMatchObject({
+        type: "chat_message",
+        message: {
+          playerId: "422",
+          username: "user422",
+          avatarUrl: "https://avatars.example/422.png",
+        },
+      });
+    }
+    const saved = await readRoom(code);
+    expect(saved.record?.game.clues).toHaveLength(1);
+    expect(saved.record?.game.clues[0].text).toBe("clue-one");
+
+    // Typing events relay to every current seat.
+    clear(host, second, third);
+    send(second, { type: "typing_start", ...writingStamp });
+    for (const id of [421, 422, 423]) {
+      expect(
+        await byId[id].waitForMessage(
+          (m) =>
+            m.type === "typing" &&
+            m.userId === "422" &&
+            m.username === "user422",
+        ),
+      ).toBeTruthy();
+    }
+    clear(host, second, third);
+    send(second, { type: "typing_stop", ...writingStamp });
+    for (const id of [421, 422, 423]) {
+      expect(
+        await byId[id].waitForMessage(
+          (m) => m.type === "stop_typing" && m.userId === "422",
+        ),
+      ).toBeTruthy();
+    }
+
+    // Sync returns a fresh private snapshot with the stored clue.
+    clear(second);
+    send(second, { type: "sync" });
+    const synced = await waitForSnapshot(
+      second,
+      (s) => s.phase === "writing" && s.clues.some((c) => c.text === "clue-one"),
+    );
+    expect(synced.myRole).toBe(writing[422].myRole);
+
+    // Only the host starts voting.
+    clear(second);
+    await expectError(
+      second,
+      { type: "start_vote", ...writingStamp },
+      "not_host",
+    );
+    expect((await readRoom(code)).record?.game.phase).toBe("writing");
+    clear(host, second, third);
+    send(host, { type: "start_vote", ...writingStamp });
+    const voting: Record<number, Snapshot> = {};
+    for (const id of [421, 422, 423]) {
+      voting[id] = await waitForSnapshot(
+        byId[id],
+        (s) => s.phase === "voting" && s.round === 1,
+      );
+      expect(voting[id].deadline).toBeGreaterThan(Date.now());
+    }
+    const votingStamp = { matchId, round: 1, phase: "voting" as const };
+
+    // First civilian vote is private: only that viewer sees myVote, no live
+    // tally or result is published.
+    const civAId = civilianEntries[0][0];
+    const civBId = civilianEntries[1][0];
+    clear(host, second, third);
+    send(byId[Number(civAId)], {
+      type: "vote",
+      ...votingStamp,
+      targetId: whiteId,
+    });
+    await waitBallots(code, 1);
+    for (const id of [421, 422, 423]) {
+      const snapshot = await waitForSnapshot(
+        byId[id],
+        (s) => s.phase === "voting",
+      );
+      expect(snapshot.lastResult).toBeNull();
+      expect(snapshot.whiteId).toBeNull();
+      expect(snapshot.myVote).toBe(
+        String(id) === civAId ? whiteId : null,
+      );
+    }
+    for (const id of [421, 422, 423]) {
+      expect(
+        JSON.stringify(
+          byId[id].messages.filter((m) => m.type === "snapshot"),
+        ),
+      ).not.toContain("ballots");
+    }
+
+    clear(host, second, third);
+    send(byId[Number(civBId)], {
+      type: "vote",
+      ...votingStamp,
+      targetId: whiteId,
+    });
+    await waitBallots(code, 2);
+    expect((await readRoom(code)).record?.game.phase).toBe("voting");
+
+    // White's vote completes all three ballots and captures White.
+    clear(host, second, third);
+    send(whiteClient, {
+      type: "vote",
+      ...votingStamp,
+      targetId: civAId,
+    });
+    const guess: Record<number, Snapshot> = {};
+    for (const id of [421, 422, 423]) {
+      guess[id] = await waitForSnapshot(
+        byId[id],
+        (s) => s.phase === "guess" && s.round === 1,
+      );
+      expect(guess[id].lastResult).toMatchObject({
+        eliminatedId: whiteId,
+        captured: true,
+      });
+      expect(guess[id].lastResult?.ballots).toHaveLength(3);
+      expect(guess[id].whiteId).toBe(whiteId);
+      expect(guess[id].deadline).toBeGreaterThan(Date.now());
+    }
+    expect(guess[Number(whiteId)].word).toBeNull();
+    expect(guess[Number(civAId)].word).toBe(word);
+    expect(guess[Number(civBId)].word).toBe(word);
+    expect(
+      guess[Number(whiteId)].roster.find((p) => p.id === whiteId)?.isAlive,
+    ).toBe(false);
+
+    // A civilian guess gets the same fixed refusal; a blank White guess is
+    // bad input and does not use White's single try.
+    const guessStamp = { matchId, round: 1, phase: "guess" as const };
+    clear(byId[Number(civAId)]);
+    await expectError(
+      byId[Number(civAId)],
+      { type: "guess_word", ...guessStamp, word },
+      "guess_not_allowed",
+    );
+    clear(whiteClient);
+    await expectError(
+      whiteClient,
+      { type: "guess_word", ...guessStamp, word: "   " },
+      "bad_request",
+    );
+    let stored = await readRoom(code);
+    expect(stored.record?.game.status).toBe("playing");
+    expect(stored.record?.game.guessUsed).toBe(false);
+
+    // A wrong final guess ends the match for civilians, with exactly one
+    // game_end per current seat and no snapshot or guess echo.
+    clear(host, second, third);
+    const wrongGuess = "WRONG-GUESS-MARKER-9911";
+    send(whiteClient, {
+      type: "guess_word",
+      ...guessStamp,
+      word: wrongGuess,
+    });
+    for (const id of [421, 422, 423]) {
+      await until(
+        () =>
+          byId[id].messages.some(
+            (m) => m.type === "game_end" && m.matchId === matchId,
+          ),
+        "game_end",
+      );
+      const ends = byId[id].messages.filter(
+        (m): m is GameEndMessage => m.type === "game_end",
+      );
+      expect(ends).toHaveLength(1);
+      expect(ends[0]).toMatchObject({
+        winner: "civilians",
+        word,
+        whiteId,
+        round: 1,
+      });
+      expect(ends[0].lastResult).toMatchObject({
+        eliminatedId: whiteId,
+        captured: true,
+      });
+      expect(
+        byId[id].messages.some((m) => m.type === "snapshot"),
+      ).toBe(false);
+      expect(JSON.stringify(byId[id].messages)).not.toContain(wrongGuess);
+    }
+    stored = await readRoom(code);
+    expect(stored.record?.game.status).toBe("finished");
+    expect(stored.record?.game.winner).toBe("civilians");
+    expect(stored.record?.game.scoreRetryAt).not.toBeNull();
+    expect(stored.record?.game.scoreRetryAt).toBeGreaterThanOrEqual(
+      stored.record?.game.endedAt!,
+    );
+    expect(stored.record?.game.cleanupAt).toBeNull();
+    expect(stored.alarm).toBe(stored.record?.game.scoreRetryAt);
+
+    // Finished sync carries the same outcome privately and never resends
+    // game_end; a rejoin also gets a finished snapshot instead of game_end.
+    clear(whiteClient);
+    send(whiteClient, { type: "sync" });
+    const finished = await waitForSnapshot(
+      whiteClient,
+      (s) => s.phase === "finished",
+    );
+    expect(finished).toMatchObject({
+      status: "finished",
+      winner: "civilians",
+      word,
+      whiteId,
+    });
+    expect(finished.lastResult).toMatchObject({
+      eliminatedId: whiteId,
+      captured: true,
+    });
+    expect(whiteClient.messages.some((m) => m.type === "game_end")).toBe(false);
+
+    const civASocket = byId[Number(civAId)];
+    const replacement = await connectRoom(code);
+    auth(replacement, `tok-${civAId}`);
+    expect((await civASocket.waitForClose()).code).toBe(CLOSE_CODE.replaced);
+    const rejoined = await waitForSnapshot(
+      replacement,
+      (s) => s.phase === "finished",
+    );
+    expect(rejoined).toMatchObject({
+      winner: "civilians",
+      word,
+      whiteId,
+    });
+    expect(replacement.messages.some((m) => m.type === "game_end")).toBe(
+      false,
+    );
+  });
+
+  it("unbinds only a dropped seat, keeps its ballot across drop and rejoin, and resumes the vote from stored ballots", async () => {
+    const code = freshCode();
+    mockGithub();
+    await createRoom(code, 431);
+    const ids = [431, 432, 433, 434];
+    const joined: Record<number, Client> = {};
+    for (const id of ids) joined[id] = await join(code, id);
+    const waiting = await waitForSnapshot(
+      joined[431],
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    for (const id of ids) clear(joined[id]);
+    send(joined[431], { type: "start_game", ...stampOf(waiting) });
+    const writing = await waitForSnapshot(
+      joined[431],
+      (s) => s.phase === "writing",
+    );
+    const matchId = writing.matchId;
+    clear(joined[431]);
+    send(joined[431], { type: "start_vote", ...stampOf(writing) });
+    await waitForSnapshot(joined[431], (s) => s.phase === "voting");
+    const votingStamp = { matchId, round: 1, phase: "voting" as const };
+
+    // Host A votes B, then drops. The seat, its life and its ballot stay;
+    // host moves to B and the vote stays open.
+    for (const id of ids) clear(joined[id]);
+    send(joined[431], { type: "vote", ...votingStamp, targetId: "432" });
+    await waitBallots(code, 1);
+    joined[431].ws.close(1000, "drop");
+    await until(async () => {
+      const { record } = await readRoom(code);
+      const seat = record?.game.seats.find((s) => s.id === "431");
+      return (
+        record?.game.hostId === "432" &&
+        seat?.connectionId === null &&
+        seat?.alive === true
+      );
+    }, "A unbound and host moved");
+    let stored = await readRoom(code);
+    expect(stored.record?.game.ballots).toHaveLength(1);
+    expect(stored.record?.game.phase).toBe("voting");
+    for (const id of [432, 433, 434]) {
+      const snapshot = await waitForSnapshot(
+        joined[id],
+        (s) =>
+          s.phase === "voting" &&
+          s.hostId === "432" &&
+          s.roster.find((p) => p.id === "431")?.connected === false,
+      );
+      expect(snapshot.roster.find((p) => p.id === "431")?.isAlive).toBe(true);
+    }
+
+    // A returns on a fresh socket: seat restored, ballot kept, host kept.
+    const returning = await connectRoom(code);
+    auth(returning, "tok-431");
+    const back = await waitForSnapshot(
+      returning,
+      (s) => s.phase === "voting" && s.myVote === "432",
+    );
+    expect(back.hostId).toBe("432");
+    expect(back.roster.find((p) => p.id === "431")).toMatchObject({
+      connected: true,
+      isAlive: true,
+      isHost: false,
+    });
+    stored = await readRoom(code);
+    expect(stored.record?.game.hostId).toBe("432");
+    expect(
+      stored.record?.game.seats.find((s) => s.id === "431")?.left,
+    ).toBe(false);
+    expect(stored.record?.game.ballots).toHaveLength(1);
+
+    // A cannot vote twice after returning.
+    clear(returning);
+    await expectError(
+      returning,
+      { type: "vote", ...votingStamp, targetId: "433" },
+      "already_voted",
+    );
+
+    // B votes C, C votes B and D votes B. A's retained stored ballot counts
+    // toward D6 and B is eliminated with all four ballots in the result.
+    clear(joined[432]);
+    send(joined[432], { type: "vote", ...votingStamp, targetId: "433" });
+    await waitBallots(code, 2);
+    clear(joined[433]);
+    send(joined[433], { type: "vote", ...votingStamp, targetId: "432" });
+    await waitBallots(code, 3);
+    clear(joined[434]);
+    send(joined[434], { type: "vote", ...votingStamp, targetId: "432" });
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.lastResult?.eliminatedId === "432";
+    }, "B eliminated");
+    for (const client of [returning, joined[432], joined[433], joined[434]]) {
+      const resolved = await waitForSnapshot(
+        client,
+        (s) => s.lastResult?.eliminatedId === "432",
+      );
+      expect(resolved.lastResult?.ballots).toHaveLength(4);
+      expect(resolved.lastResult?.ballots).toContainEqual({
+        voterId: "431",
+        targetId: "432",
+      });
+    }
+    stored = await readRoom(code);
+    expect(stored.record?.game.status).toBe("playing");
+    expect(stored.record?.game.seats).toHaveLength(4);
+    expect(
+      stored.record?.game.seats.find((s) => s.id === "432")?.alive,
+    ).toBe(false);
+    expect(stored.record?.game.hostId).toBe("431");
+  });
+
+  it("defers an empty phase into grace and lets a return before abandonAt settle it once", async () => {
+    const code = freshCode();
+    mockGithub();
+    await createRoom(code, 451);
+    const ids = [451, 452, 453];
+    const joined: Record<number, Client> = {};
+    for (const id of ids) joined[id] = await join(code, id);
+    const waiting = await waitForSnapshot(
+      joined[451],
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    send(joined[451], { type: "start_game", ...stampOf(waiting) });
+    await waitForSnapshot(joined[451], (s) => s.phase === "writing");
+
+    for (const id of ids) joined[id].ws.close(1000, "drop");
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return (
+        record?.game.phase === "writing" &&
+        record.game.seats.every((seat) => seat.connectionId === null)
+      );
+    }, "all seats dropped");
+
+    const deadline = Date.now() - 1000;
+    await patchGame(code, (game) => {
+      game.deadline = deadline;
+    });
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    let stored = await readRoom(code);
+    expect(stored.record?.game.phase).toBe("writing");
+    expect(stored.record?.game.lastResult).toBeNull();
+    expect(stored.record?.game.seats.every((seat) => seat.alive)).toBe(true);
+    expect(stored.record?.game.abandonAt).toBe(deadline + 60_000);
+    expect(stored.alarm).toBe(stored.record?.game.abandonAt);
+
+    // A verified return before abandonAt clears grace and settles the
+    // overdue writing deadline once, immediately entering voting.
+    const returning = await join(code, 452);
+    const settled = await waitForSnapshot(
+      returning,
+      (s) => s.phase === "voting" && s.round === 1,
+    );
+    expect(settled.deadline).toBeGreaterThan(Date.now());
+    stored = await readRoom(code);
+    expect(stored.record?.game.phase).toBe("voting");
+    expect(stored.record?.game.abandonAt).toBeNull();
+    expect(stored.record?.game.seats).toHaveLength(3);
+    expect(stored.record?.game.hostId).toBe("452");
+    expect(stored.alarm).toBe(stored.record?.game.deadline);
+  });
+
+  it("deletes at or after abandonAt without scoring and abandons on a very late first tick with stale bindings", async () => {
+    // Scheduled grace end: a return at/after expiry finds no room and nothing
+    // is written to the Scoreboard.
+    const codeA = freshCode();
+    mockGithub();
+    await createRoom(codeA, 461);
+    const idsA = [461, 462, 463];
+    const joinedA: Record<number, Client> = {};
+    for (const id of idsA) joinedA[id] = await join(codeA, id);
+    const waitA = await waitForSnapshot(
+      joinedA[461],
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    send(joinedA[461], { type: "start_game", ...stampOf(waitA) });
+    await waitForSnapshot(joinedA[461], (s) => s.phase === "writing");
+    for (const id of idsA) joinedA[id].ws.close(1000, "drop");
+    await until(async () => {
+      const { record } = await readRoom(codeA);
+      return record?.game.seats.every((seat) => seat.connectionId === null);
+    }, "all A dropped");
+    await patchGame(codeA, (game) => {
+      game.deadline = Date.now() - 1000;
+    });
+    expect(await runDurableObjectAlarm(roomStub(codeA))).toBe(true);
+    let storedA = await readRoom(codeA);
+    expect(storedA.record?.game.abandonAt).not.toBeNull();
+    await patchGame(codeA, (game) => {
+      game.abandonAt = Date.now() - 1;
+    });
+    const late = await exports.default.fetch(
+      new Request(`https://worker.test/v1/rooms/${codeA}/ws?v=1`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    expect(late.status).toBe(404);
+    storedA = await readRoom(codeA);
+    expect(storedA.record).toBeUndefined();
+    expect(storedA.keys).toEqual([]);
+    expect(storedA.alarm).toBeNull();
+    expect(await scoreboardPlayerRows(idsA)).toEqual([]);
+
+    // Very late first tick: all seats still have stored bindings while the
+    // sockets were lost by a close-force eviction after the deadline. The
+    // missing sockets are reconciled first, then one tick abandons and
+    // deletes without scoring.
+    const codeB = freshCode();
+    await createRoom(codeB, 471);
+    const idsB = [471, 472, 473];
+    const joinedB: Record<number, Client> = {};
+    for (const id of idsB) joinedB[id] = await join(codeB, id);
+    const waitB = await waitForSnapshot(
+      joinedB[471],
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    send(joinedB[471], { type: "start_game", ...stampOf(waitB) });
+    await waitForSnapshot(joinedB[471], (s) => s.phase === "writing");
+    await patchGame(codeB, (game) => {
+      game.deadline = Date.now() - 120_000;
+    });
+    await evictDurableObject(roomStub(codeB), { webSockets: "close" });
+    const beforeTick = await readRoom(codeB);
+    expect(
+      beforeTick.record?.game.seats.every(
+        (seat) => seat.connectionId !== null,
+      ),
+    ).toBe(true);
+    expect(await runDurableObjectAlarm(roomStub(codeB))).toBe(true);
+    const afterTick = await readRoom(codeB);
+    expect(afterTick.record).toBeUndefined();
+    expect(afterTick.keys).toEqual([]);
+    expect(afterTick.alarm).toBeNull();
+    expect(await scoreboardPlayerRows(idsB)).toEqual([]);
+  });
+
+  it("keeps time moving for a connected eliminated spectator after deadline + 60 s", async () => {
+    const code = freshCode();
+    mockGithub();
+    await createRoom(code, 481);
+    const host = await join(code, 481);
+    const second = await join(code, 482);
+    const third = await join(code, 483);
+    const byId: Record<number, Client> = { 481: host, 482: second, 483: third };
+    const waiting = await waitForSnapshot(
+      host,
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    clear(host, second, third);
+    send(host, { type: "start_game", ...stampOf(waiting) });
+    const writing = await waitForSnapshot(
+      host,
+      (s) => s.phase === "writing",
+    );
+    const matchId = writing.matchId;
+    send(host, { type: "start_vote", ...stampOf(writing) });
+    const votingSnapshots: Record<number, Snapshot> = {};
+    for (const id of [481, 482, 483]) {
+      votingSnapshots[id] = await waitForSnapshot(
+        byId[id],
+        (s) => s.phase === "voting",
+      );
+    }
+    const stored = await readRoom(code);
+    const whiteId = stored.record!.game.whiteId!;
+    const whiteClient = byId[Number(whiteId)];
+    const civilians = [481, 482, 483].filter((id) => String(id) !== whiteId);
+    const votingStamp = { matchId, round: 1, phase: "voting" as const };
+
+    send(byId[civilians[0]], {
+      type: "vote",
+      ...votingStamp,
+      targetId: whiteId,
+    });
+    await waitBallots(code, 1);
+    send(byId[civilians[1]], {
+      type: "vote",
+      ...votingStamp,
+      targetId: whiteId,
+    });
+    await waitBallots(code, 2);
+    const civTarget = String(civilians[0]);
+    send(whiteClient, {
+      type: "vote",
+      ...votingStamp,
+      targetId: civTarget,
+    });
+    await waitForSnapshot(whiteClient, (s) => s.phase === "guess");
+
+    // Both living civilians drop; the eliminated White stays connected as a
+    // spectator, so a deadline long past deadline + 60 s still times out to
+    // a civilian win instead of abandoning.
+    for (const id of civilians) byId[id].ws.close(1000, "drop");
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.seats
+        .filter((seat) => String(seat.id) !== whiteId)
+        .every((seat) => seat.connectionId === null);
+    }, "living seats dropped");
+    await patchGame(code, (game) => {
+      game.deadline = Date.now() - 120_000;
+    });
+    clear(whiteClient);
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    const end = (await whiteClient.waitForMessage(
+      (m) => m.type === "game_end",
+    )) as GameEndMessage;
+    expect(end.winner).toBe("civilians");
+    const after = await readRoom(code);
+    expect(after.record?.game.status).toBe("finished");
+    expect(after.record?.game.abandonAt).toBeNull();
+    expect(after.record?.game.winner).toBe("civilians");
+    expect(after.record?.game.cleanupAt).toBeNull();
+  });
+
+  it("reconciles a full ten-seat match after close-force eviction and admits every original seat back", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids = Array.from({ length: 10 }, (_, i) => 700 + i);
+    await createRoom(code, ids[0]);
+    const first: Record<number, Client> = {};
+    for (const id of ids) first[id] = await join(code, id);
+    const waiting = await waitForSnapshot(
+      first[ids[0]],
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    send(first[ids[0]], { type: "start_game", ...stampOf(waiting) });
+    const started = await waitForSnapshot(
+      first[ids[0]],
+      (s) => s.phase === "writing" && s.roster.length === 10,
+    );
+    const matchId = started.matchId;
+    let stored = await readRoom(code);
+    expect(stored.record?.game.seats).toHaveLength(10);
+    expect(stored.record?.game.seats.every((seat) => seat.alive)).toBe(true);
+
+    await evictDurableObject(roomStub(code), { webSockets: "close" });
+    // The scheduled phase alarm runs early and reconciles all ten missing
+    // sockets; the phase is not due yet, so play keeps all ten seats.
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    stored = await readRoom(code);
+    expect(stored.record?.game.seats).toHaveLength(10);
+    expect(
+      stored.record?.game.seats.every((seat) => seat.connectionId === null),
+    ).toBe(true);
+    expect(stored.record?.game.status).toBe("playing");
+    expect(stored.record?.game.phase).toBe("writing");
+    expect(stored.record?.game.hostId).toBeNull();
+    expect(stored.record?.game.abandonAt).toBeNull();
+    expect(stored.alarm).toBe(stored.record?.game.deadline);
+
+    // Every original player can return into the full room; one seat each.
+    const returned: Record<number, Client> = {};
+    for (const id of ids) {
+      const client = await connectRoom(code);
+      auth(client, `tok-${id}`);
+      returned[id] = client;
+      await waitForSnapshot(
+        client,
+        (s) => s.phase === "writing" && s.round === 1,
+      );
+    }
+    stored = await readRoom(code);
+    expect(stored.record?.game.seats).toHaveLength(10);
+    expect(
+      stored.record?.game.seats.every((seat) => seat.connectionId !== null),
+    ).toBe(true);
+    expect(stored.record?.game.hostId).toBe(String(ids[0]));
+    const returnedSnap = await waitForSnapshot(
+      returned[ids[9]],
+      (s) => s.phase === "writing" && s.roster.length === 10,
+    );
+    expect(returnedSnap.matchId).toBe(matchId);
+    expect(returnedSnap.roster.every((player) => player.connected)).toBe(true);
+
+    await patchGame(code, (game) => {
+      game.deadline = Date.now() - 10;
+    });
+    expect(await runDurableObjectAlarm(roomStub(code))).toBe(true);
+    stored = await readRoom(code);
+    expect(stored.record?.game.phase).toBe("voting");
+    expect(stored.record?.game.seats).toHaveLength(10);
+    expect(stored.record?.game.seats.every((seat) => seat.alive)).toBe(true);
+  });
+});
