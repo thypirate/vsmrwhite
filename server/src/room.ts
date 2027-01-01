@@ -507,6 +507,24 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
       if (failed.length > 0) await this.reconcileFailedSockets(failed);
     }
 
+    private async deliverSnapshotToSeat(
+      record: RoomRecord,
+      ws: WebSocket,
+      att: SocketAttachment,
+      now: number,
+    ): Promise<void> {
+      if (att.userId === null) return;
+      const snapshot = snapshotFor(
+        record.game,
+        { seatId: att.userId, connectionId: att.connectionId },
+        now,
+      );
+      if (!snapshot) return;
+      if (!this.send(ws, snapshot)) {
+        await this.reconcileFailedSockets([ws]);
+      }
+    }
+
     private async deliverGameEnd(record: RoomRecord, _now: number): Promise<void> {
       if (
         record.game.status !== "finished" ||
@@ -1220,7 +1238,13 @@ export function createRoomClass(verifier: TokenVerifier, options: RoomOptions = 
         return;
       }
 
-      if (snapshotAction || changed) {
+      const voteStaysOpen =
+        frame.type === "vote" &&
+        record.game.status === "playing" &&
+        record.game.phase === "voting";
+      if (voteStaysOpen) {
+        await this.deliverSnapshotToSeat(record, ws, att, actionNow);
+      } else if (snapshotAction || changed) {
         await this.deliverSnapshots(record, actionNow);
       }
       if (frame.type === "chat" && clueId !== null) {

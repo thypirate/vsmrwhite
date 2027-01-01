@@ -255,6 +255,58 @@ async function waitBallots(code: string, count: number): Promise<void> {
   }, `${count} ballots`);
 }
 
+interface SendSpyEntry {
+  userId: string | null;
+  types: string[];
+}
+
+async function installSendSpy(code: string): Promise<void> {
+  await runInDurableObject(roomStub(code), (_instance, state) => {
+    for (const ws of state.getWebSockets()) {
+      const spySocket = ws as WebSocket & {
+        __mrWhiteSpy?: boolean;
+        __mrWhiteSent?: string[];
+      };
+      if (spySocket.__mrWhiteSpy) continue;
+      const originalSend = ws.send.bind(ws);
+      spySocket.__mrWhiteSpy = true;
+      spySocket.__mrWhiteSent = [];
+      ws.send = (data: string | ArrayBuffer) => {
+        let type = "binary";
+        try {
+          type = JSON.parse(String(data)).type as string;
+        } catch {
+          // Binary or non-JSON frame.
+        }
+        spySocket.__mrWhiteSent?.push(type);
+        return originalSend(data);
+      };
+    }
+  });
+}
+
+async function resetSendSpy(code: string): Promise<void> {
+  await runInDurableObject(roomStub(code), (_instance, state) => {
+    for (const ws of state.getWebSockets()) {
+      const spySocket = ws as WebSocket & { __mrWhiteSent?: string[] };
+      if (spySocket.__mrWhiteSent) spySocket.__mrWhiteSent.length = 0;
+    }
+  });
+}
+
+async function readSendSpy(code: string): Promise<SendSpyEntry[]> {
+  return await runInDurableObject(roomStub(code), (_instance, state) =>
+    state.getWebSockets().map((ws) => {
+      const att = ws.deserializeAttachment() as SocketAttachment | null;
+      const spySocket = ws as WebSocket & { __mrWhiteSent?: string[] };
+      return {
+        userId: att?.userId ?? null,
+        types: [...(spySocket.__mrWhiteSent ?? [])],
+      };
+    }),
+  );
+}
+
 async function expectError(
   client: Client,
   frame: unknown,
@@ -798,34 +850,43 @@ describe("Room match alarms and delivery", () => {
     }
     const votingStamp = { matchId, round: 1, phase: "voting" as const };
 
-    // First civilian vote is private: only that viewer sees myVote, no live
-    // tally or result is published.
+    // A non-resolving vote is private: only the voter gets a snapshot. The
+    // other sockets must not receive a live tally update.
     const civAId = civilianEntries[0][0];
     const civBId = civilianEntries[1][0];
+    await installSendSpy(code);
     clear(host, second, third);
+    await resetSendSpy(code);
     send(byId[Number(civAId)], {
       type: "vote",
       ...votingStamp,
       targetId: whiteId,
     });
     await waitBallots(code, 1);
+    const voterSnapshot = await waitForSnapshot(
+      byId[Number(civAId)],
+      (s) => s.phase === "voting" && s.myVote === whiteId,
+    );
+    expect(voterSnapshot.lastResult).toBeNull();
+    expect(voterSnapshot.whiteId).toBeNull();
+    expect(JSON.stringify(voterSnapshot)).not.toContain("ballots");
+
+    const voteSends = await readSendSpy(code);
+    const snapshotSends = voteSends.flatMap((entry) =>
+      entry.types
+        .filter((type) => type === "snapshot")
+        .map(() => entry.userId),
+    );
+    expect(snapshotSends).toEqual([civAId]);
     for (const id of [421, 422, 423]) {
-      const snapshot = await waitForSnapshot(
-        byId[id],
-        (s) => s.phase === "voting",
+      const snapshots = byId[id].messages.filter(
+        (message) => message.type === "snapshot",
       );
-      expect(snapshot.lastResult).toBeNull();
-      expect(snapshot.whiteId).toBeNull();
-      expect(snapshot.myVote).toBe(
-        String(id) === civAId ? whiteId : null,
-      );
-    }
-    for (const id of [421, 422, 423]) {
-      expect(
-        JSON.stringify(
-          byId[id].messages.filter((m) => m.type === "snapshot"),
-        ),
-      ).not.toContain("ballots");
+      if (String(id) === civAId) {
+        expect(snapshots).toHaveLength(1);
+      } else {
+        expect(snapshots).toHaveLength(0);
+      }
     }
 
     clear(host, second, third);
