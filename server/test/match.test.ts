@@ -360,6 +360,7 @@ type CountedStorage = DurableObjectStorage & {
   __mrWhiteSetAlarmCount?: number;
   __mrWhiteDeleteAlarmCount?: number;
   __mrWhiteWriteSpy?: boolean;
+  __mrWhiteOrderErrors?: string[];
 };
 
 async function installWriteCounter(code: string): Promise<void> {
@@ -370,6 +371,8 @@ async function installWriteCounter(code: string): Promise<void> {
     storage.__mrWhitePutCount = 0;
     storage.__mrWhiteSetAlarmCount = 0;
     storage.__mrWhiteDeleteAlarmCount = 0;
+    storage.__mrWhiteOrderErrors = [];
+    let alarmCallsSincePut = 0;
 
     const kv = storage.kv as DurableObjectStorage["kv"] & {
       put: (...args: unknown[]) => Promise<unknown>;
@@ -377,18 +380,28 @@ async function installWriteCounter(code: string): Promise<void> {
     const originalPut = kv.put.bind(kv);
     kv.put = (...args: unknown[]) => {
       storage.__mrWhitePutCount! += 1;
+      alarmCallsSincePut = 0;
+      queueMicrotask(() => {
+        if (alarmCallsSincePut === 0) {
+          storage.__mrWhiteOrderErrors!.push(
+            "state put yielded before setAlarm/deleteAlarm",
+          );
+        }
+      });
       return originalPut(...args);
     };
 
     const originalSetAlarm = storage.setAlarm.bind(storage);
     storage.setAlarm = ((alarm: Date | number) => {
       storage.__mrWhiteSetAlarmCount! += 1;
+      alarmCallsSincePut += 1;
       return originalSetAlarm(alarm);
     }) as typeof storage.setAlarm;
 
     const originalDeleteAlarm = storage.deleteAlarm.bind(storage);
     storage.deleteAlarm = (() => {
       storage.__mrWhiteDeleteAlarmCount! += 1;
+      alarmCallsSincePut += 1;
       return originalDeleteAlarm();
     }) as typeof storage.deleteAlarm;
   });
@@ -400,6 +413,14 @@ async function resetWriteCounter(code: string): Promise<void> {
     storage.__mrWhitePutCount = 0;
     storage.__mrWhiteSetAlarmCount = 0;
     storage.__mrWhiteDeleteAlarmCount = 0;
+    storage.__mrWhiteOrderErrors = [];
+  });
+}
+
+async function readPersistOrderErrors(code: string): Promise<string[]> {
+  return await runInDurableObject(roomStub(code), (_instance, state) => {
+    const storage = state.storage as CountedStorage;
+    return [...(storage.__mrWhiteOrderErrors ?? [])];
   });
 }
 
@@ -975,13 +996,11 @@ describe("Room match alarms and delivery", () => {
     );
     expect(snapshotSends).toEqual([civAId]);
     for (const id of [421, 422, 423]) {
-      const snapshots = byId[id].messages.filter(
-        (message) => message.type === "snapshot",
-      );
       if (String(id) === civAId) {
-        expect(snapshots).toHaveLength(1);
+        expect(byId[id].messages).toHaveLength(1);
+        expect(byId[id].messages[0].type).toBe("snapshot");
       } else {
-        expect(snapshots).toHaveLength(0);
+        expect(byId[id].messages).toHaveLength(0);
       }
     }
 
@@ -1608,28 +1627,49 @@ describe("Room match alarms and delivery", () => {
         .every((seat) => seat.connectionId === null);
     }, "dropped players disconnected");
 
-    // The deadline becomes due while GitHub verification is in flight. Pin the
-    // runtime alarm far ahead after upgrade so the alarm cannot finish first;
-    // the post-GitHub housekeeping must observe the overdue deadline.
-    await patchGame(code, (game) => {
-      game.deadline = Date.now() + 500;
-    });
+    // Keep the runtime alarm far ahead after upgrade so the alarm cannot finish
+    // first. The mocked GitHub call polls this Room's own storage; the test
+    // moves the deadline into the past only after verification has started.
     const returning = await connectRoom(code);
     await setRoomAlarm(code, Date.now() + 10 * 60_000);
+    let roomState: DurableObjectState | undefined;
+    await runInDurableObject(roomStub(code), (_instance, state) => {
+      roomState = state;
+    });
     clear(online);
 
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-        await new Promise((resolve) => setTimeout(resolve, 900));
+    const githubMock = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const deadlinePast = async (): Promise<boolean> => {
+          const record = roomState?.storage.kv.get<RoomRecord>(STATE_KEY);
+          const deadline = record?.game.deadline;
+          return deadline !== null && deadline !== undefined && deadline <= Date.now();
+        };
+        while (!(await deadlinePast())) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        // Keep verification pending across the overdue boundary for a moment.
+        await new Promise((resolve) => setTimeout(resolve, 600));
         const headers = (init?.headers ?? {}) as Record<string, string>;
         const token = (headers.Authorization ?? "").replace(/^Bearer /, "");
         const match = /^tok-(\d+)$/.exec(token);
         return githubJson(match ? Number(match[1]) : returningId);
-      }),
+      },
     );
+    vi.stubGlobal("fetch", githubMock);
 
+    await new Promise((resolve) => setTimeout(resolve, 600));
     auth(returning, `tok-${returningId}`);
+    await until(
+      () => githubMock.mock.calls.length === 1,
+      "delayed GitHub verification started",
+    );
+    // Give the mock time to enter its storage poll, then make the deadline
+    // overdue while GitHub is still checking.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await patchGame(code, (game) => {
+      game.deadline = Date.now() - 10;
+    });
     const end = (await returning.waitForMessage(
       (message) => message.type === "game_end" && message.matchId === matchId,
     )) as GameEndMessage;
@@ -1779,11 +1819,15 @@ describe("Room match alarms and delivery", () => {
     });
 
     await resetWriteCounter(code);
+    const beforeSync = clients[ids[1]].messages.length;
     send(clients[ids[1]], { type: "sync" });
-    await waitForSnapshot(
-      clients[ids[1]],
-      (snapshot) => snapshot.phase === "writing",
+    await until(
+      () => clients[ids[1]].messages.length > beforeSync,
+      "fresh sync reply",
     );
+    const syncReply = clients[ids[1]].messages.at(-1);
+    expect(syncReply?.type).toBe("snapshot");
+    expect((syncReply as Snapshot).phase).toBe("writing");
     expect(await readWriteCounts(code)).toEqual({
       kvPut: 0,
       setAlarm: 0,
@@ -1816,6 +1860,29 @@ describe("Room match alarms and delivery", () => {
     const clueWrites = await readWriteCounts(code);
     expect(clueWrites.kvPut).toBe(1);
     expect(clueWrites.setAlarm).toBe(1);
+  });
+
+  it("keeps state put and alarm scheduling in one turn for set and delete", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number] = [1751, 1752, 1753];
+    await createRoom(code, ids[0]);
+    await installWriteCounter(code);
+
+    await playToFinished(code, ids);
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.scoreRetryAt === null;
+    }, "score saved");
+    await until(async () => {
+      const { alarm } = await readRoom(code);
+      return alarm === null;
+    }, "finished connected room clears alarm");
+
+    const counts = await readWriteCounts(code);
+    expect(counts.setAlarm).toBeGreaterThan(0);
+    expect(counts.deleteAlarm).toBeGreaterThan(0);
+    expect(await readPersistOrderErrors(code)).toEqual([]);
   });
 
   it("unbinds the right seat when a broadcast send fails", async () => {
@@ -1955,9 +2022,12 @@ describe("Room match alarms and delivery", () => {
       (snapshot) => snapshot.phase === "writing",
     );
     const stamp = stampOf(writing);
-    const clueText = `7C-${"A".repeat(417)}${"€".repeat(50)}${"😀".repeat(10)}${"Z".repeat(10)}`;
+    const clueText = `${"€".repeat(480)}${"😀".repeat(10)}`;
+    const maxByteClueText = "€".repeat(500);
     expect(clueText).toHaveLength(500);
-    expect(new TextEncoder().encode(clueText).length).toBeGreaterThan(500);
+    expect(new TextEncoder().encode(clueText).length).toBe(1480);
+    expect(maxByteClueText).toHaveLength(500);
+    expect(new TextEncoder().encode(maxByteClueText).length).toBe(1500);
 
     const sendClues = (id: number, count: number) => {
       for (let i = 0; i < count; i += 1) {
@@ -1972,9 +2042,14 @@ describe("Room match alarms and delivery", () => {
     }, "189 clues persisted");
 
     const replacement = await join(code, ids[1]);
-    for (let i = 0; i < 11; i += 1) {
+    for (let i = 0; i < 10; i += 1) {
       send(replacement, { type: "chat", ...stamp, message: clueText });
     }
+    send(replacement, {
+      type: "chat",
+      ...stamp,
+      message: maxByteClueText,
+    });
     await until(async () => {
       const { record } = await readRoom(code);
       return record?.game.clues.length === 200;
@@ -1985,15 +2060,23 @@ describe("Room match alarms and delivery", () => {
       game.deadline = farDeadline;
     });
     await setRoomAlarm(code, farDeadline);
+    const beforeEviction = await readRoom(code);
+    const expectedClues = beforeEviction.record!.game.clues.map(({ id, text }) => ({
+      id,
+      text,
+    }));
     await evictDurableObject(roomStub(code), { webSockets: "close" });
 
     const stored = await readRoom(code);
     expect(stored.record?.game.seats).toHaveLength(10);
     expect(stored.record?.game.clues).toHaveLength(200);
-    for (const clue of stored.record!.game.clues) {
-      expect(clue.text).toBe(clueText);
-      expect(clue.text).toHaveLength(500);
-    }
+    expect(stored.record!.game.clues.map(({ id, text }) => ({ id, text }))).toEqual(
+      expectedClues,
+    );
+    expect(expectedClues.filter(({ text }) => text === clueText)).toHaveLength(199);
+    expect(
+      expectedClues.filter(({ text }) => text === maxByteClueText),
+    ).toHaveLength(1);
 
     const returned = await join(code, ids[2]);
     const snapshot = await waitForSnapshot(
@@ -2001,7 +2084,9 @@ describe("Room match alarms and delivery", () => {
       (message) => message.phase === "writing" && message.clues.length === 200,
     );
     expect(snapshot.clues).toHaveLength(200);
-    expect(snapshot.clues[199].text).toBe(clueText);
+    expect(snapshot.clues.map(({ id, text }) => ({ id, text }))).toEqual(
+      expectedClues,
+    );
   });
 });
 

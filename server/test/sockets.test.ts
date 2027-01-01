@@ -865,15 +865,17 @@ describe("Room sockets and seats", () => {
 
   it("closes 4004 and leaves no state when deletion wins during GitHub verification", async () => {
     const code = freshCode();
-    let releaseVerification: () => void = () => {};
-    const verificationGate = new Promise<void>((resolve) => {
-      releaseVerification = resolve;
+    await createRoom(code, 900);
+    let roomState: DurableObjectState | undefined;
+    await runInDurableObject(roomStub(code), (_instance, state) => {
+      roomState = state;
     });
     const github = mockGithub(async () => {
-      await verificationGate;
+      while (roomState?.storage.kv.get(STATE_KEY) !== undefined) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
       return githubJson(901);
     });
-    await createRoom(code, 900);
     const client = await connectRoom(code);
     auth(client, "tok-901");
     await until(() => github.mock.calls.length === 1, "GitHub call started");
@@ -881,7 +883,6 @@ describe("Room sockets and seats", () => {
     await runInDurableObject(roomStub(code), async (_instance, state) => {
       await state.storage.deleteAll();
     });
-    releaseVerification();
 
     expect((await client.waitForClose()).code).toBe(CLOSE_CODE.gone);
     const after = await readRoom(code);
