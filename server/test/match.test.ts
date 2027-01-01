@@ -1555,6 +1555,117 @@ describe("Room match alarms and delivery", () => {
     ).toHaveLength(1);
   });
 
+  it("snapshots a returning player when housekeeping finishes during delayed GitHub auth", async () => {
+    const code = freshCode();
+    mockGithub();
+    const ids: [number, number, number] = [2101, 2102, 2103];
+    await createRoom(code, ids[0]);
+    const clients: Record<number, Client> = {};
+    for (const id of ids) clients[id] = await join(code, id);
+    const waiting = await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "waiting",
+    );
+    send(clients[ids[0]], { type: "start_game", ...stampOf(waiting) });
+    const writing = await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "writing",
+    );
+    const matchId = writing.matchId;
+    const writingStamp = stampOf(writing);
+    send(clients[ids[0]], { type: "start_vote", ...writingStamp });
+    await waitForSnapshot(
+      clients[ids[0]],
+      (snapshot) => snapshot.phase === "voting",
+    );
+    const stored = await readRoom(code);
+    const whiteId = stored.record!.game.whiteId!;
+    const online = clients[Number(whiteId)];
+    const droppedIds = ids.filter((id) => String(id) !== whiteId);
+    const returningId = droppedIds[0];
+    const votingStamp = { matchId, round: 1, phase: "voting" as const };
+
+    for (const voterId of droppedIds) {
+      send(clients[voterId], {
+        type: "vote",
+        ...votingStamp,
+        targetId: whiteId,
+      });
+    }
+    await waitBallots(code, 2);
+    send(clients[Number(whiteId)], {
+      type: "vote",
+      ...votingStamp,
+      targetId: String(returningId),
+    });
+    await waitForSnapshot(online, (snapshot) => snapshot.phase === "guess");
+
+    for (const id of droppedIds) clients[id].ws.close(1000, "drop");
+    await until(async () => {
+      const { record } = await readRoom(code);
+      return record?.game.seats
+        .filter((seat) => String(seat.id) !== whiteId)
+        .every((seat) => seat.connectionId === null);
+    }, "dropped players disconnected");
+
+    // The deadline becomes due while GitHub verification is in flight. Pin the
+    // runtime alarm far ahead after upgrade so the alarm cannot finish first;
+    // the post-GitHub housekeeping must observe the overdue deadline.
+    await patchGame(code, (game) => {
+      game.deadline = Date.now() + 500;
+    });
+    const returning = await connectRoom(code);
+    await setRoomAlarm(code, Date.now() + 10 * 60_000);
+    clear(online);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const token = (headers.Authorization ?? "").replace(/^Bearer /, "");
+        const match = /^tok-(\d+)$/.exec(token);
+        return githubJson(match ? Number(match[1]) : returningId);
+      }),
+    );
+
+    auth(returning, `tok-${returningId}`);
+    const end = (await returning.waitForMessage(
+      (message) => message.type === "game_end" && message.matchId === matchId,
+    )) as GameEndMessage;
+
+    const snapshotIndex = returning.messages.findIndex(
+      (message) => message.type === "snapshot",
+    );
+    const endIndex = returning.messages.findIndex(
+      (message) => message.type === "game_end",
+    );
+    expect(snapshotIndex).toBeGreaterThanOrEqual(0);
+    expect(endIndex).toBeGreaterThan(snapshotIndex);
+    expect(
+      returning.messages.filter((message) => message.type === "snapshot"),
+    ).toHaveLength(1);
+    expect(
+      returning.messages.filter((message) => message.type === "game_end"),
+    ).toHaveLength(1);
+    const snapshot = returning.messages[snapshotIndex] as Snapshot;
+    expect(snapshot.phase).toBe("finished");
+    expect(snapshot.matchId).toBe(matchId);
+    expect(snapshot.whiteId).toBe(whiteId);
+    expect(snapshot.word).toBe(end.word);
+
+    const onlineEnd = (await online.waitForMessage(
+      (message) => message.type === "game_end" && message.matchId === matchId,
+    )) as GameEndMessage;
+    expect(onlineEnd).toMatchObject({ matchId, winner: end.winner });
+    expect(
+      online.messages.filter((message) => message.type === "game_end"),
+    ).toHaveLength(1);
+    expect(
+      online.messages.filter((message) => message.type === "snapshot"),
+    ).toHaveLength(0);
+  });
+
   it("reconciles a full ten-seat match after close-force eviction and admits every original seat back", async () => {
     const code = freshCode();
     mockGithub();
